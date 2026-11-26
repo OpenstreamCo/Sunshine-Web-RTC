@@ -1939,6 +1939,23 @@ namespace platf::dxgi {
         return capture_e::reinit;
     }
 
+    // Get the destination ready before taking the driver's texture: a free image and its lock
+    // can wait for the encoder, and while this holds the shared texture the driver cannot
+    // publish into it (it keeps the frame aside and the stream gets it late).
+    std::shared_ptr<platf::img_t> img;
+    if (!pull_free_image_cb(img)) {
+      return capture_e::interrupted;
+    }
+    auto d3d_img = std::static_pointer_cast<img_d3d_t>(img);
+    if (complete_img(d3d_img.get(), false) != 0) {
+      return capture_e::capture_error;
+    }
+    texture_lock_helper lock_helper(d3d_img->capture_mutex.get());
+    if (!lock_helper.lock()) {
+      BOOST_LOG(error) << "Failed to lock capture texture";
+      return capture_e::capture_error;
+    }
+
     ID3D11Texture2D *raw = nullptr;
     RemoteIddFrameInfo frame;
     if (!consumer->Acquire(static_cast<DWORD>(timeout.count()), &raw, &frame)) {
@@ -1961,24 +1978,8 @@ namespace platf::dxgi {
       return capture_e::reinit;
     }
 
-    std::shared_ptr<platf::img_t> img;
-    if (!pull_free_image_cb(img)) {
-      return capture_e::interrupted;
-    }
-
-    auto d3d_img = std::static_pointer_cast<img_d3d_t>(img);
     d3d_img->blank = false;
-    if (complete_img(d3d_img.get(), false) != 0) {
-      return capture_e::capture_error;
-    }
-    {
-      texture_lock_helper lock_helper(d3d_img->capture_mutex.get());
-      if (!lock_helper.lock()) {
-        BOOST_LOG(error) << "Failed to lock capture texture";
-        return capture_e::capture_error;
-      }
-      device_ctx->CopyResource(d3d_img->capture_texture.get(), src.get());
-    }
+    device_ctx->CopyResource(d3d_img->capture_texture.get(), src.get());
 
     auto frame_timestamp = std::chrono::steady_clock::now();
     if (frame.QpcPresent) {

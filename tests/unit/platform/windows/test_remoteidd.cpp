@@ -332,6 +332,63 @@ TEST(RemoteIddCaptureTest, CapturesPublishedFramesAt240Hz) {
 }
 
 /**
+ * @brief Waiting for a free image (the encoder) does not keep the driver's texture busy.
+ *
+ * The driver never waits for the shared texture: a frame that finds it held is kept aside
+ * and reaches the stream late, or not at all if a newer one replaces it.
+ */
+TEST(RemoteIddCaptureTest, DoesNotHoldDriverTextureWhileWaitingForAnImage) {
+  ComPtr<ID3D11Device> pdev;
+  ComPtr<ID3D11DeviceContext> pctx;
+  if (!create_device(pdev, pctx)) {
+    GTEST_SKIP() << "No D3D11 hardware device";
+  }
+
+  const auto session = unique_session(4);
+  osms::ridd::FramePublisher publisher(pdev, pctx, session, test_ns, nullptr);
+  frame_source_t boot;
+  ASSERT_TRUE(boot.init(pdev.Get(), 64, 64));
+  ASSERT_EQ(publisher.Publish(boot.texture.Get(), 0), osms::ridd::FramePublisher::Result::Published);
+
+  SetEnvironmentVariableW(L"OSMS_RIDD_NS", test_ns);
+  SetEnvironmentVariableW(L"OSMS_RIDD_SESSION", std::to_wstring(session).c_str());
+  auto restore_capture = config::video.capture;
+  config::video.capture = "remoteidd";
+  auto cleanup = util::fail_guard([&]() {
+    config::video.capture = restore_capture;
+    SetEnvironmentVariableW(L"OSMS_RIDD_NS", nullptr);
+    SetEnvironmentVariableW(L"OSMS_RIDD_SESSION", nullptr);
+  });
+
+  video::config_t config {1920, 1080, 60, 0, 20000, 1, 1, 0, 1, 0, 0, 0};
+  auto disp = std::dynamic_pointer_cast<platf::dxgi::display_ridd_vram_t>(platf::display(platf::mem_type_e::dxgi, "", config));
+  if (!disp) {
+    GTEST_SKIP() << "No display output to initialize the capture backend";
+  }
+
+  frame_source_t src;
+  ASSERT_TRUE(src.init(pdev.Get(), disp->width_before_rotation, disp->height_before_rotation));
+  src.paint(pctx.Get(), publisher.LastFrameId() + 1);
+  ASSERT_EQ(publisher.Publish(src.texture.Get(), 0), osms::ridd::FramePublisher::Result::Published);
+
+  // The encoder is slow to hand back an image; the session presents meanwhile.
+  std::vector<std::shared_ptr<platf::img_t>> pool;
+  auto published_while_waiting = osms::ridd::FramePublisher::Result::Failed;
+  auto pull = [&](std::shared_ptr<platf::img_t> &out) {
+    src.paint(pctx.Get(), publisher.LastFrameId() + 1);
+    published_while_waiting = publisher.Publish(src.texture.Get(), 0);
+    pool.push_back(disp->alloc_img());
+    out = pool.back();
+    return true;
+  };
+
+  std::shared_ptr<platf::img_t> img;
+  ASSERT_EQ(disp->snapshot(pull, img, 100ms, false), platf::capture_e::ok);
+  disp->release_snapshot();
+  EXPECT_EQ(published_while_waiting, osms::ridd::FramePublisher::Result::Published);
+}
+
+/**
  * @brief Part names map to the cells of the 2x2 grid; unknown names to none.
  */
 TEST(RemoteIddMosaicLayoutTest, MapsPartNamesToCells) {
