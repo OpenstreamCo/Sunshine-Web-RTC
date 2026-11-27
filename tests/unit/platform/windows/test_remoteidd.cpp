@@ -389,6 +389,152 @@ TEST(RemoteIddCaptureTest, DoesNotHoldDriverTextureWhileWaitingForAnImage) {
 }
 
 /**
+ * @brief The backend takes the refresh rate of its display, which only Desktop Duplication set.
+ */
+TEST(RemoteIddCaptureTest, ReadsTheDisplayRefreshRate) {
+  ComPtr<ID3D11Device> pdev;
+  ComPtr<ID3D11DeviceContext> pctx;
+  if (!create_device(pdev, pctx)) {
+    GTEST_SKIP() << "No D3D11 hardware device";
+  }
+
+  const auto session = unique_session(8);
+  osms::ridd::FramePublisher publisher(pdev, pctx, session, test_ns, nullptr);
+  frame_source_t boot;
+  ASSERT_TRUE(boot.init(pdev.Get(), 64, 64));
+  ASSERT_EQ(publisher.Publish(boot.texture.Get(), 0), osms::ridd::FramePublisher::Result::Published);
+
+  SetEnvironmentVariableW(L"OSMS_RIDD_NS", test_ns);
+  SetEnvironmentVariableW(L"OSMS_RIDD_SESSION", std::to_wstring(session).c_str());
+  auto restore_capture = config::video.capture;
+  config::video.capture = "remoteidd";
+  auto cleanup = util::fail_guard([&]() {
+    config::video.capture = restore_capture;
+    SetEnvironmentVariableW(L"OSMS_RIDD_NS", nullptr);
+    SetEnvironmentVariableW(L"OSMS_RIDD_SESSION", nullptr);
+  });
+
+  video::config_t config {1920, 1080, 60, 0, 20000, 1, 1, 0, 1, 0, 0, 0};
+  auto disp = std::dynamic_pointer_cast<platf::dxgi::display_ridd_vram_t>(platf::display(platf::mem_type_e::dxgi, "", config));
+  if (!disp) {
+    GTEST_SKIP() << "No display output to initialize the capture backend";
+  }
+
+  DXGI_OUTPUT_DESC desc {};
+  ASSERT_TRUE(SUCCEEDED(disp->output->GetDesc(&desc)));
+  DEVMODEW mode {};
+  mode.dmSize = sizeof(mode);
+  if (!EnumDisplaySettingsW(desc.DeviceName, ENUM_CURRENT_SETTINGS, &mode) || mode.dmDisplayFrequency <= 1) {
+    EXPECT_EQ(disp->display_refresh_rate.Numerator, 0u);
+    EXPECT_FALSE(disp->timestamps_on_display_ticks);
+    return;
+  }
+  EXPECT_EQ(disp->display_refresh_rate.Numerator, mode.dmDisplayFrequency);
+  EXPECT_EQ(disp->display_refresh_rate.Denominator, 1u);
+  EXPECT_EQ(disp->display_refresh_rate_rounded, static_cast<int>(mode.dmDisplayFrequency));
+  EXPECT_TRUE(disp->timestamps_on_display_ticks);
+}
+
+/**
+ * @brief A seat at 120 Hz streamed at 60 fps sends every other frame, evenly spaced.
+ *
+ * Before the backend knew its refresh rate, capture() sampled a 60 fps grid that fell on the
+ * display ticks, and whether it took the odd or the even frame depended on timer jitter.
+ */
+TEST(RemoteIddCaptureTest, SendsEveryOtherFrameOfA120HzSeatAt60Fps) {
+  ComPtr<ID3D11Device> pdev;
+  ComPtr<ID3D11DeviceContext> pctx;
+  if (!create_device(pdev, pctx)) {
+    GTEST_SKIP() << "No D3D11 hardware device";
+  }
+
+  const auto session = unique_session(9);
+  osms::ridd::FramePublisher publisher(pdev, pctx, session, test_ns, nullptr);
+  frame_source_t boot;
+  ASSERT_TRUE(boot.init(pdev.Get(), 64, 64));
+  ASSERT_EQ(publisher.Publish(boot.texture.Get(), 0), osms::ridd::FramePublisher::Result::Published);
+
+  SetEnvironmentVariableW(L"OSMS_RIDD_NS", test_ns);
+  SetEnvironmentVariableW(L"OSMS_RIDD_SESSION", std::to_wstring(session).c_str());
+  auto restore_capture = config::video.capture;
+  config::video.capture = "remoteidd";
+  auto cleanup = util::fail_guard([&]() {
+    config::video.capture = restore_capture;
+    SetEnvironmentVariableW(L"OSMS_RIDD_NS", nullptr);
+    SetEnvironmentVariableW(L"OSMS_RIDD_SESSION", nullptr);
+  });
+
+  video::config_t config {1920, 1080, 60, 0, 20000, 1, 1, 0, 1, 0, 0, 0};
+  auto disp = std::dynamic_pointer_cast<platf::dxgi::display_ridd_vram_t>(platf::display(platf::mem_type_e::dxgi, "", config));
+  if (!disp) {
+    GTEST_SKIP() << "No display output to initialize the capture backend";
+  }
+  // The seat's display, whatever the monitor of the machine running the test.
+  disp->display_refresh_rate = {120, 1};
+  disp->display_refresh_rate_rounded = 120;
+  disp->timestamps_on_display_ticks = true;
+
+  frame_source_t src;
+  ASSERT_TRUE(src.init(pdev.Get(), disp->width_before_rotation, disp->height_before_rotation));
+  src.paint(pctx.Get(), publisher.LastFrameId() + 1);
+  ASSERT_EQ(publisher.Publish(src.texture.Get(), 0), osms::ridd::FramePublisher::Result::Published);
+
+  // IddCx stamps each frame with the tick it is presented on; the driver publishes it somewhat
+  // later, by an amount that varies with the load of the session (here up to 1.5 ms).
+  LARGE_INTEGER freq, qpc0;
+  QueryPerformanceFrequency(&freq);
+  QueryPerformanceCounter(&qpc0);
+  const auto steady0 = std::chrono::steady_clock::now();
+  const auto tick = std::chrono::nanoseconds(1'000'000'000 / 120);
+  std::atomic<bool> producing {true};
+  std::thread producer([&]() {
+    for (int i = 1; producing && i < 120 * 5; ++i) {
+      sleep_until_precise(steady0 + tick * i + std::chrono::microseconds((i * 7919) % 1500));
+      src.paint(pctx.Get(), publisher.LastFrameId() + 1);
+      publisher.Publish(src.texture.Get(), static_cast<UINT64>(qpc0.QuadPart + freq.QuadPart * i / 120));
+    }
+    producing = false;
+  });
+
+  std::vector<std::shared_ptr<platf::img_t>> pool;
+  auto pull = [&](std::shared_ptr<platf::img_t> &out) {
+    auto it = std::find_if(pool.begin(), pool.end(), [](auto &img) {
+      return img.use_count() == 1;
+    });
+    if (it == pool.end()) {
+      pool.push_back(disp->alloc_img());
+      it = pool.end() - 1;
+    }
+    out = *it;
+    return true;
+  };
+  std::vector<std::chrono::steady_clock::time_point> sent;
+  auto push = [&](std::shared_ptr<platf::img_t> &&img, bool frame_captured) {
+    if (frame_captured && img && img->frame_timestamp) {
+      sent.push_back(*img->frame_timestamp);
+    }
+    return producing && sent.size() < 120;
+  };
+  bool cursor = false;
+  auto status = disp->capture(push, pull, &cursor);
+  producing = false;
+  producer.join();
+
+  EXPECT_EQ(status, platf::capture_e::ok);
+  ASSERT_GE(sent.size(), 100u);
+  // The first frames settle the schedule; after that, two display ticks between frames sent.
+  int uneven = 0;
+  for (size_t i = 5; i < sent.size(); ++i) {
+    const double ticks = std::chrono::duration<double>(sent[i] - sent[i - 1]) / tick;
+    if (ticks < 1.5 || ticks > 2.5) {
+      ++uneven;
+      ADD_FAILURE() << "frame " << i << " sent " << ticks << " ticks after the previous one";
+    }
+  }
+  EXPECT_EQ(uneven, 0);
+}
+
+/**
  * @brief Part names map to the cells of the 2x2 grid; unknown names to none.
  */
 TEST(RemoteIddMosaicLayoutTest, MapsPartNamesToCells) {

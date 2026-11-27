@@ -367,8 +367,15 @@ namespace platf::dxgi {
     output_t output;  ///< DXGI output duplicated for capture.
     device_t device;  ///< D3D11 device used for desktop duplication capture.
     device_ctx_t device_ctx;  ///< D3D11 device context used for copy and render operations.
-    DXGI_RATIONAL display_refresh_rate;  ///< Display refresh rate.
-    int display_refresh_rate_rounded;  ///< Display refresh rate rounded.
+    DXGI_RATIONAL display_refresh_rate {};  ///< Display refresh rate; zero when the backend does not know it.
+    int display_refresh_rate_rounded = 0;  ///< Display refresh rate rounded.
+    /**
+     * @brief Frame timestamps are the display ticks the frames were presented on.
+     *
+     * When the display rate is a multiple of the client rate, every other frame then lands exactly
+     * one tick before its slot; see arrival_tolerance().
+     */
+    bool timestamps_on_display_ticks = false;
 
     DXGI_MODE_ROTATION display_rotation = DXGI_MODE_ROTATION_UNSPECIFIED;  ///< Display rotation.
     int width_before_rotation;  ///< Width before rotation.
@@ -1014,6 +1021,17 @@ namespace platf::dxgi {
     }
 
   private:
+    /**
+     * @brief Take the refresh rate of the seat's display, which only Desktop Duplication sets.
+     *
+     * Without it capture() samples a client-rate grid that lines up with the display ticks: a
+     * 120 Hz seat streamed at 60 fps then sends odd or even frames depending on timer jitter
+     * (the motion stutters), and the capture takes the driver's texture just as the driver
+     * publishes the next frame. With it, capture() sends frames as they arrive, capped at the
+     * client rate. Single-session mode only: the mosaic keeps the grid.
+     */
+    void read_refresh_rate();
+
     /**
      * @brief One session of a mosaic stream and its rectangle on the canvas.
      */

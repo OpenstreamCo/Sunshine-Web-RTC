@@ -266,7 +266,7 @@ namespace platf::dxgi {
       if (display_rate >= client_rate * 1.5) {
         const std::chrono::nanoseconds period = std::chrono::nanoseconds(1s) * client_frame_rate_adjusted.Denominator / client_frame_rate_adjusted.Numerator;
         const std::chrono::nanoseconds tick = std::chrono::nanoseconds(1s) * display_refresh_rate.Denominator / display_refresh_rate.Numerator;
-        arrival_limiter.emplace(period, std::min(tick, period / 2));
+        arrival_limiter.emplace(period, arrival_tolerance(tick, period, timestamps_on_display_ticks));
         BOOST_LOG(info) << "Capturing frames as they arrive, capped at " << client_rate << "fps (display " << display_rate << "Hz)";
       }
     }

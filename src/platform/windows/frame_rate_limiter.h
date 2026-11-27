@@ -5,10 +5,30 @@
 #pragma once
 
 // standard includes
+#include <algorithm>
 #include <chrono>
 #include <optional>
 
 namespace platf::dxgi {
+  /**
+   * @brief How much earlier than its slot the limiter accepts a frame.
+   *
+   * @details One display tick, so that a frame composed on the tick before its slot still goes
+   * out. When the timestamps are the ticks themselves and the display rate is a multiple of the
+   * client rate (a 120 Hz display streamed at 60 fps), every other frame lands exactly one tick
+   * before its slot and timestamp jitter decides whether it is taken: the stream alternates
+   * between odd and even frames and the motion stutters. Half a tick keeps that choice away from
+   * the boundary. Never more than half a client period, so the cap still holds.
+   *
+   * @param tick Display refresh interval.
+   * @param period Client frame period.
+   * @param on_ticks Frame timestamps are the display ticks the frames were presented on.
+   * @return Early-arrival tolerance for frame_rate_limiter_t.
+   */
+  inline std::chrono::nanoseconds arrival_tolerance(std::chrono::nanoseconds tick, std::chrono::nanoseconds period, bool on_ticks) {
+    return std::min(on_ticks ? tick / 2 : tick, period / 2);
+  }
+
   /**
    * @brief Passes captured frames as they arrive while capping their average rate.
    *

@@ -218,6 +218,7 @@ namespace platf::dxgi {
         return -1;
       }
       BOOST_LOG(info) << "RemoteIdd: reading frames for session "sv << session;
+      read_refresh_rate();
       return 0;
     }
 
@@ -285,6 +286,22 @@ namespace platf::dxgi {
     }
     BOOST_LOG(info) << "RemoteIdd mosaic: "sv << tiles.size() << " sessions on a "sv << canvas_w << 'x' << canvas_h << " canvas"sv;
     return 0;
+  }
+
+  void display_ridd_vram_t::read_refresh_rate() {
+    DXGI_OUTPUT_DESC desc {};
+    DEVMODEW mode {};
+    mode.dmSize = sizeof(mode);
+    // 0 and 1 mean "the hardware default": the rate stays unknown and capture() keeps its grid.
+    if (!output || FAILED(output->GetDesc(&desc)) || !EnumDisplaySettingsW(desc.DeviceName, ENUM_CURRENT_SETTINGS, &mode) || mode.dmDisplayFrequency <= 1) {
+      BOOST_LOG(info) << "RemoteIdd: display refresh rate unknown"sv;
+      return;
+    }
+    display_refresh_rate = {static_cast<UINT>(mode.dmDisplayFrequency), 1};
+    display_refresh_rate_rounded = static_cast<int>(mode.dmDisplayFrequency);
+    // The driver stamps each frame with the QPC time IddCx presented it at.
+    timestamps_on_display_ticks = true;
+    BOOST_LOG(info) << "RemoteIdd: display refresh rate ["sv << mode.dmDisplayFrequency << "Hz]"sv;
   }
 
   bool display_ridd_vram_t::layout_changed() {

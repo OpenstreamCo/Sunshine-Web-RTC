@@ -10,6 +10,7 @@
   // standard includes
   #include <chrono>
   #include <cmath>
+  #include <vector>
 
   // local includes
   #include <src/platform/windows/frame_rate_limiter.h>
@@ -20,6 +21,24 @@ using limiter_t = platf::dxgi::frame_rate_limiter_t;
 namespace {
   constexpr std::chrono::nanoseconds period_60 {16'666'667};
   constexpr std::chrono::nanoseconds tick_125 {8'000'000};
+  constexpr std::chrono::nanoseconds tick_120 {8'333'333};
+
+  /**
+   * @brief Indices of the frames a limiter accepts from a display at twice the client rate that
+   * presents on every tick, with timestamps a few microseconds off the tick.
+   */
+  std::vector<int> accepted_on_double_rate_display(std::chrono::nanoseconds tolerance) {
+    limiter_t limiter {period_60, tolerance};
+    const auto origin = limiter_t::clock::time_point {} + 1h;
+    std::vector<int> accepted;
+    for (int i = 0; i < 600; ++i) {
+      const std::chrono::microseconds jitter {(i * 7919) % 41 - 20};
+      if (limiter.accept(origin + tick_120 * i + jitter)) {
+        accepted.push_back(i);
+      }
+    }
+    return accepted;
+  }
 
   /**
    * @brief Count the frames a limiter accepts when content is presented at @p content_period and
@@ -106,5 +125,38 @@ TEST(FrameRateLimiterTests, CapsFasterContentToClientRate) {
  */
 TEST(FrameRateLimiterTests, PassesSlowerContent) {
   EXPECT_EQ(accepted_frames(20ms, tick_125, 10s), 500);
+}
+
+/**
+ * @brief Composed frames may arrive one display tick before their slot.
+ */
+TEST(FrameRateLimiterTests, ToleratesOneTickForComposedFrames) {
+  EXPECT_EQ(platf::dxgi::arrival_tolerance(tick_125, period_60, false), tick_125);
+}
+
+/**
+ * @brief Timestamps on the display ticks get half a tick.
+ */
+TEST(FrameRateLimiterTests, ToleratesHalfATickForTimestampsOnTicks) {
+  EXPECT_EQ(platf::dxgi::arrival_tolerance(tick_120, period_60, true), tick_120 / 2);
+}
+
+/**
+ * @brief The tolerance never exceeds half a client period, or the cap would not hold.
+ */
+TEST(FrameRateLimiterTests, ToleranceNeverExceedsHalfAPeriod) {
+  EXPECT_EQ(platf::dxgi::arrival_tolerance(20ms, period_60, false), period_60 / 2);
+  EXPECT_EQ(platf::dxgi::arrival_tolerance(40ms, period_60, true), period_60 / 2);
+}
+
+/**
+ * @brief A 120 Hz display streamed at 60 fps gives every other frame, never two in a row.
+ */
+TEST(FrameRateLimiterTests, TakesEveryOtherFrameOfADoubleRateDisplay) {
+  const auto accepted = accepted_on_double_rate_display(platf::dxgi::arrival_tolerance(tick_120, period_60, true));
+  ASSERT_EQ(accepted.size(), 300u);
+  for (size_t i = 1; i < accepted.size(); ++i) {
+    EXPECT_EQ(accepted[i] - accepted[i - 1], 2) << "frame " << accepted[i];
+  }
 }
 #endif
