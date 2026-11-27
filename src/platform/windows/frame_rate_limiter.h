@@ -30,6 +30,25 @@ namespace platf::dxgi {
   }
 
   /**
+   * @brief Whether capture should send frames as they arrive instead of on a client-rate grid.
+   *
+   * @details A grid over a faster display loses the cadence: at 90 fps over 120 Hz it sends runs
+   * of consecutive frames and then skips, where three frames out of four in a steady 1-1-2
+   * pattern are expected. With timestamps on the display ticks the limiter keeps that pattern at
+   * any rate clearly above the client's; a display at the client rate stays on the grid, where
+   * every frame already has its own slot. Composed timestamps (Desktop Duplication of an RDP
+   * session) switch only well above the client rate, as before.
+   *
+   * @param display_rate Display refresh rate in Hz.
+   * @param client_rate Client frame rate in frames per second.
+   * @param on_ticks Frame timestamps are the display ticks the frames were presented on.
+   * @return True to use frame_rate_limiter_t.
+   */
+  inline bool use_arrival_pacing(double display_rate, double client_rate, bool on_ticks) {
+    return display_rate >= client_rate * (on_ticks ? 1.1 : 1.5);
+  }
+
+  /**
    * @brief Passes captured frames as they arrive while capping their average rate.
    *
    * @details When the display composes much faster than the client frame rate, sampling it on a

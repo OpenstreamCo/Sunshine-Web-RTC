@@ -150,6 +150,27 @@ TEST(FrameRateLimiterTests, ToleranceNeverExceedsHalfAPeriod) {
 }
 
 /**
+ * @brief Composed timestamps switch to arrival pacing only well above the client rate.
+ */
+TEST(FrameRateLimiterTests, PacesComposedFramesByArrivalOnlyWellAboveClientRate) {
+  EXPECT_TRUE(platf::dxgi::use_arrival_pacing(250, 60, false));
+  EXPECT_TRUE(platf::dxgi::use_arrival_pacing(120, 60, false));
+  EXPECT_FALSE(platf::dxgi::use_arrival_pacing(120, 90, false));
+  EXPECT_FALSE(platf::dxgi::use_arrival_pacing(60, 60, false));
+}
+
+/**
+ * @brief Timestamps on the display ticks switch as soon as the display is clearly faster.
+ */
+TEST(FrameRateLimiterTests, PacesTickedFramesByArrivalWhenDisplayIsFaster) {
+  EXPECT_TRUE(platf::dxgi::use_arrival_pacing(120, 60, true));
+  EXPECT_TRUE(platf::dxgi::use_arrival_pacing(120, 90, true));
+  EXPECT_TRUE(platf::dxgi::use_arrival_pacing(144, 120, true));
+  EXPECT_FALSE(platf::dxgi::use_arrival_pacing(120, 120, true));
+  EXPECT_FALSE(platf::dxgi::use_arrival_pacing(60, 59.94, true));
+}
+
+/**
  * @brief A 120 Hz display streamed at 60 fps gives every other frame, never two in a row.
  */
 TEST(FrameRateLimiterTests, TakesEveryOtherFrameOfADoubleRateDisplay) {

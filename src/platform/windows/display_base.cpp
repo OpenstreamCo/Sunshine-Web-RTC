@@ -263,7 +263,7 @@ namespace platf::dxgi {
     if (display_refresh_rate.Numerator > 0 && display_refresh_rate.Denominator > 0) {
       const double display_rate = (double) display_refresh_rate.Numerator / display_refresh_rate.Denominator;
       const double client_rate = (double) client_frame_rate_adjusted.Numerator / client_frame_rate_adjusted.Denominator;
-      if (display_rate >= client_rate * 1.5) {
+      if (use_arrival_pacing(display_rate, client_rate, timestamps_on_display_ticks)) {
         const std::chrono::nanoseconds period = std::chrono::nanoseconds(1s) * client_frame_rate_adjusted.Denominator / client_frame_rate_adjusted.Numerator;
         const std::chrono::nanoseconds tick = std::chrono::nanoseconds(1s) * display_refresh_rate.Denominator / display_refresh_rate.Numerator;
         arrival_limiter.emplace(period, arrival_tolerance(tick, period, timestamps_on_display_ticks));
