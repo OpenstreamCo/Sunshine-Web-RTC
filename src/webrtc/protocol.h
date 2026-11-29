@@ -60,6 +60,8 @@ namespace webrtc_stream::protocol {
     video_codec_e codec = video_codec_e::h264;  ///< Video codec.
     bool hdr = false;  ///< Whether a 10-bit BT.2020 PQ stream is requested.
     int audio_channels = 2;  ///< Audio channel count; only stereo is supported.
+    std::string network_type = "unknown";  ///< How the TV is connected: "ethernet", "wifi" or "unknown".
+    int link_kbps = 0;  ///< The TV's network link in kilobits per second, or 0 when it does not know it.
 
     /**
      * @brief Compare two settings field by field.

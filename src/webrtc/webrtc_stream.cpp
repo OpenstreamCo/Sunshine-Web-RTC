@@ -30,6 +30,7 @@
 
 // local includes
 #include "input_bridge.h"
+#include "link_pacing.h"
 #include "protocol.h"
 #include "sdp.h"
 #include "src/audio.h"
@@ -294,55 +295,87 @@ namespace webrtc_stream {
     }
 
     /**
-     * @brief Bytes sent per millisecond at most: 80% of 1 Gbps, the GameStream sender's rate.
+     * @brief Bytes resent on the TV's request, counted by @ref counted_nack_responder_t and
+     * charged to the link by @ref frame_pacer_t.
      */
-    constexpr std::size_t PACED_BYTES_PER_MS = 1'000'000'000ULL * 80 / 100 / 8 / 1000;
+    using resent_bytes_t = std::atomic<std::size_t>;
 
     /**
-     * @brief Paces a frame's RTP packets the way the GameStream sender does.
+     * @brief Answers the TV's retransmission requests, and tells the pacer how much it resent.
      *
-     * The packetizer hands over a whole frame at once. A 4K keyframe is hundreds of packets,
-     * and written back to back they overflow the UDP socket's send buffer, which drops them
-     * without telling anyone. The TV is left without the keyframe it asked for, asks again and
-     * receives another burst, and the picture stays black while audio, a few small packets
-     * at a time, carries on. Sending a millisecond's worth at most, then waiting for the next
-     * millisecond, keeps every frame inside the buffer at the cost of a few milliseconds on the
-     * largest ones. It is the last handler of the chain and runs on the video sender thread,
-     * which has nothing else to do meanwhile; NACK retransmissions do not pass through it.
+     * libdatachannel's responder, with room for a whole 4K keyframe. Retransmissions leave from
+     * the network thread, outside the pacer; counting them lets the pacer hold back the next
+     * packets by as much, so the link as a whole stays at the paced rate, which matters most
+     * exactly when the TV is losing packets.
+     */
+    class counted_nack_responder_t final: public rtc::MediaHandler {
+    public:
+      /**
+       * @brief Answer NACKs and count what is resent.
+       * @param resent_bytes Counter shared with the pacer.
+       */
+      explicit counted_nack_responder_t(std::shared_ptr<resent_bytes_t> resent_bytes):
+          _responder {std::make_shared<rtc::RtcpNackResponder>(link_pacing::NACK_HISTORY_PACKETS)},
+          _resent_bytes {std::move(resent_bytes)} {
+      }
+
+      void incoming(rtc::message_vector &messages, const rtc::message_callback &send) override {
+        _responder->incoming(messages, [this, &send](rtc::message_ptr packet) {
+          _resent_bytes->fetch_add(packet->size(), std::memory_order_relaxed);
+          send(std::move(packet));
+        });
+      }
+
+      void outgoing(rtc::message_vector &messages, const rtc::message_callback &send) override {
+        _responder->outgoing(messages, send);
+      }
+
+    private:
+      std::shared_ptr<rtc::RtcpNackResponder> _responder;  ///< Keeps the sent packets and finds the requested ones.
+      std::shared_ptr<resent_bytes_t> _resent_bytes;  ///< Bytes resent since the pacer last looked.
+    };
+
+    /**
+     * @brief Paces a frame's RTP packets to the TV's link.
+     *
+     * The packetizer hands over a whole frame at once. A 4K keyframe is a few thousand packets,
+     * and written back to back they overflow the UDP socket's send buffer or, sooner, the switch
+     * port in front of a TV on a slower link, which drop them without telling anyone. The TV is
+     * left without the keyframe it asked for, asks again and receives another burst, and the
+     * picture stays black while audio, a few small packets at a time, carries on. Packets leave in
+     * bursts of a millisecond's worth at the paced rate: the GameStream sender's 800 Mbps when the
+     * TV does not report its link, and nine tenths of the link when it does. That costs the largest
+     * frames a few milliseconds, which on a slow link they would spend queued in the switch anyway.
+     * It is the last handler of the chain and runs on the video sender thread, which has nothing
+     * else to do meanwhile.
      */
     class frame_pacer_t final: public rtc::MediaHandler {
     public:
+      /**
+       * @brief Pace at the given rate.
+       * @param kbps Kilobits per second.
+       * @param resent_bytes Bytes the NACK responder resent outside the pacer.
+       */
+      frame_pacer_t(int kbps, std::shared_ptr<resent_bytes_t> resent_bytes):
+          _clock {kbps},
+          _resent_bytes {std::move(resent_bytes)} {
+      }
+
       void outgoing(rtc::message_vector &messages, const rtc::message_callback &send) override {
         if (!_timer) {
           _timer = platf::create_high_precision_timer();
         }
-        // A frame that follows a large one closely starts where that one's pacing ended.
-        const auto frame_start = std::max(_next_frame_start, std::chrono::steady_clock::now());
-        std::size_t frame_bytes = 0;
-        std::size_t group_bytes = 0;
         for (auto &message : messages) {
-          if (group_bytes >= PACED_BYTES_PER_MS) {
-            wait_until(frame_start + paced_duration(frame_bytes));
-            group_bytes = 0;
+          const auto resent = _resent_bytes->exchange(0, std::memory_order_relaxed);
+          if (const auto due = _clock.admit(message->size() + resent, std::chrono::steady_clock::now())) {
+            wait_until(*due);
           }
-          frame_bytes += message->size();
-          group_bytes += message->size();
           send(std::move(message));
         }
         messages.clear();
-        _next_frame_start = frame_start + paced_duration(frame_bytes);
       }
 
     private:
-      /**
-       * @brief Time the given number of bytes takes at the paced rate.
-       * @param bytes Bytes sent.
-       * @return Duration.
-       */
-      static std::chrono::nanoseconds paced_duration(std::size_t bytes) {
-        return std::chrono::nanoseconds {std::chrono::nanoseconds {1ms}.count() * static_cast<std::int64_t>(bytes) / static_cast<std::int64_t>(PACED_BYTES_PER_MS)};
-      }
-
       /**
        * @brief Sleep until a point in time, precisely when the platform allows it.
        * @param due When to wake.
@@ -359,8 +392,9 @@ namespace webrtc_stream {
         }
       }
 
+      link_pacing::pacing_clock_t _clock;  ///< When the link will be clear.
+      std::shared_ptr<resent_bytes_t> _resent_bytes;  ///< Bytes resent outside the pacer.
       std::unique_ptr<platf::high_precision_timer> _timer;  ///< Created on the sending thread.
-      std::chrono::steady_clock::time_point _next_frame_start {};  ///< When the previous frame's pacing ends.
     };
 
     /**
@@ -394,9 +428,12 @@ namespace webrtc_stream {
       bool stop_requested = false;  ///< The stream must end.
       std::optional<std::string> failure;  ///< Why the host ended the stream.
       safe::mail_raw_t::event_t<bool> idr_event;  ///< Keyframe requests, once capture runs.
+      link_pacing::keyframe_gate_t keyframe_gate;  ///< Lets one keyframe be on its way at a time.
       std::uint32_t pli_requests = 0;  ///< Keyframes the TV's WebRTC stack asked for since the last log line.
       std::uint32_t watchdog_requests = 0;  ///< Keyframes the TV app's stall watchdog asked for since the last log line.
+      std::uint32_t keyframes_encoded = 0;  ///< Requests that made the encoder send a keyframe, since the last log line.
       std::chrono::steady_clock::time_point last_request_log {};  ///< When keyframe requests were last logged.
+      std::shared_ptr<resent_bytes_t> resent_bytes = std::make_shared<resent_bytes_t>(0);  ///< Retransmitted video bytes not yet charged to the pacer.
 
       std::mutex candidate_mutex;  ///< Protects candidate buffering.
       bool has_remote_description = false;  ///< Whether the answer was applied.
@@ -420,25 +457,39 @@ namespace webrtc_stream {
       }
 
       /**
-       * @brief Encode the next frame as IDR, logging the requests at most once a second.
+       * @brief Encode the next frame as IDR, unless one is already on its way, logging the
+       * requests at most once a second.
        *
-       * A PLI storm would otherwise flood the log, while a single line per second still shows
-       * whether the TV asked at all while its picture was black.
+       * The TV repeats its request until a keyframe arrives, so while one is being encoded and
+       * sent, and briefly after, further requests are taken as having crossed it; see
+       * @ref link_pacing::keyframe_gate_t. A PLI storm would otherwise flood the log, while a
+       * single line per second still shows whether the TV asked at all while its picture was black.
        * @param from_watchdog Whether the TV app asked because its picture stopped, rather than its WebRTC stack through PLI.
        */
       void request_keyframe(bool from_watchdog) {
         std::lock_guard lock(mutex);
         ++(from_watchdog ? watchdog_requests : pli_requests);
-        if (idr_event) {
+        const auto now = std::chrono::steady_clock::now();
+        if (idr_event && keyframe_gate.request(now)) {
+          ++keyframes_encoded;
           idr_event->raise(true);
         }
-        const auto now = std::chrono::steady_clock::now();
         if (now - last_request_log >= 1s) {
-          BOOST_LOG(info) << "WebRTC: session "sv << id << " keyframe requested: "sv << pli_requests << " PLI, "sv << watchdog_requests << " from the TV stall watchdog"sv;
+          BOOST_LOG(info) << "WebRTC: session "sv << id << " keyframe requested: "sv << pli_requests << " PLI, "sv << watchdog_requests << " from the TV stall watchdog; "sv << keyframes_encoded << " encoded"sv;
           pli_requests = 0;
           watchdog_requests = 0;
+          keyframes_encoded = 0;
           last_request_log = now;
         }
+      }
+
+      /**
+       * @brief Note that a keyframe has gone out in full, so requests that crossed it are not
+       * answered with another.
+       */
+      void keyframe_sent() {
+        std::lock_guard lock(mutex);
+        keyframe_gate.sent(std::chrono::steady_clock::now());
       }
 
       /**
@@ -1242,6 +1293,18 @@ namespace webrtc_stream {
           connection->stream = stream;
         }
         BOOST_LOG(info) << "WebRTC: starting "sv << title << " at "sv << settings.width << 'x' << settings.height << '@' << settings.fps << ", "sv << protocol::codec_name(settings.codec) << ", "sv << settings.bitrate_kbps << " kbps, HDR "sv << (settings.hdr ? "on"sv : "off"sv);
+        {
+          const auto stream_kbps = link_pacing::stream_bitrate_kbps(settings.bitrate_kbps, settings.link_kbps);
+          auto line = std::string {"WebRTC: TV network "} + settings.network_type;
+          if (settings.link_kbps > 0) {
+            line += ", " + std::to_string(settings.link_kbps / 1000) + " Mbps link";
+          }
+          line += "; video paced at " + std::to_string(link_pacing::paced_kbps(settings.link_kbps) / 1000) + " Mbps";
+          if (stream_kbps < settings.bitrate_kbps) {
+            line += ", bitrate limited to " + std::to_string(stream_kbps) + " kbps";
+          }
+          BOOST_LOG(info) << line;
+        }
 
         send_session_status(connection, stream, "starting");
         send_session_status(connection, stream, "starting-webrtc");
@@ -1424,21 +1487,22 @@ namespace webrtc_stream {
         stream->video_track = stream->peer->addTrack(video);
 
         stream->video_rtp = std::make_shared<rtc::RtpPacketizationConfig>(VIDEO_SSRC, RTP_CNAME, sdp::VIDEO_PAYLOAD_TYPE, VIDEO_CLOCK_RATE);
+        const auto fragment_size = link_pacing::max_fragment_size(settings.network_type).value_or(rtc::RtpPacketizer::DefaultMaxFragmentSize);
         std::shared_ptr<rtc::RtpPacketizer> packetizer;
         switch (settings.codec) {
           case protocol::video_codec_e::hevc:
-            packetizer = std::make_shared<rtc::H265RtpPacketizer>(rtc::NalUnit::Separator::StartSequence, stream->video_rtp);
+            packetizer = std::make_shared<rtc::H265RtpPacketizer>(rtc::NalUnit::Separator::StartSequence, stream->video_rtp, fragment_size);
             break;
           case protocol::video_codec_e::av1:
             // Each encoded frame is one AV1 temporal unit of size-delimited OBUs.
-            packetizer = std::make_shared<rtc::AV1RtpPacketizer>(rtc::AV1RtpPacketizer::Packetization::TemporalUnit, stream->video_rtp);
+            packetizer = std::make_shared<rtc::AV1RtpPacketizer>(rtc::AV1RtpPacketizer::Packetization::TemporalUnit, stream->video_rtp, fragment_size);
             break;
           case protocol::video_codec_e::h264:
-            packetizer = std::make_shared<rtc::H264RtpPacketizer>(rtc::NalUnit::Separator::StartSequence, stream->video_rtp);
+            packetizer = std::make_shared<rtc::H264RtpPacketizer>(rtc::NalUnit::Separator::StartSequence, stream->video_rtp, fragment_size);
             break;
         }
         packetizer->addToChain(std::make_shared<rtc::RtcpSrReporter>(stream->video_rtp));
-        packetizer->addToChain(std::make_shared<rtc::RtcpNackResponder>());
+        packetizer->addToChain(std::make_shared<counted_nack_responder_t>(stream->resent_bytes));
         packetizer->addToChain(std::make_shared<rtc::PliHandler>([weak_stream] {
           const auto stream = weak_stream.lock();
           if (!stream) {
@@ -1447,7 +1511,7 @@ namespace webrtc_stream {
           // Sunshine encodes the next frame as IDR; no intermediate client has to ask for it.
           stream->request_keyframe(false);
         }));
-        packetizer->addToChain(std::make_shared<frame_pacer_t>());
+        packetizer->addToChain(std::make_shared<frame_pacer_t>(link_pacing::paced_kbps(settings.link_kbps), stream->resent_bytes));
         stream->video_track->setMediaHandler(packetizer);
         stream->video_track->onOpen([weak_stream] {
           if (const auto stream = weak_stream.lock()) {
@@ -1641,7 +1705,9 @@ namespace webrtc_stream {
         video_config.framerate = settings.fps;
         video_config.framerateX100 = settings.fps * 100;
         // WebRTC needs no GameStream FEC, so only the audio and RTP overhead come off the total.
-        video_config.bitrate = settings.bitrate_kbps - std::min(512, settings.bitrate_kbps / 5) - std::min(500, settings.bitrate_kbps / 10);
+        // A TV that reports its link gets no more than the link can carry with keyframes.
+        const auto stream_kbps = link_pacing::stream_bitrate_kbps(settings.bitrate_kbps, settings.link_kbps);
+        video_config.bitrate = stream_kbps - std::min(512, stream_kbps / 5) - std::min(500, stream_kbps / 10);
         video_config.slicesPerFrame = 1;
         // The TV recovers losses through NACK and keyframes, not reference frame invalidation.
         video_config.numRefFrames = 1;
@@ -1729,6 +1795,10 @@ namespace webrtc_stream {
             last_timestamp = timestamp;
             try {
               stream->video_track->sendFrame(reinterpret_cast<const rtc::byte *>(payload.data()), payload.size(), rtc::FrameInfo(stream->video_rtp->startTimestamp + timestamp));
+              // sendFrame returns once the pacer has let the last packet out.
+              if (packet->is_idr()) {
+                stream->keyframe_sent();
+              }
             } catch (const std::exception &e) {
               BOOST_LOG(warning) << "WebRTC: video frame not sent: "sv << e.what();
               stream->request_stop();
