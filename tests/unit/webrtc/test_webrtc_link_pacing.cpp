@@ -2,8 +2,14 @@
  * @file tests/unit/webrtc/test_webrtc_link_pacing.cpp
  * @brief Tests for fitting the TV stream to the TV's network link.
  */
-// lib includes
-#include <gtest/gtest.h>
+
+// test includes
+#include "../../tests_common.h"
+
+// standard includes
+#include <cstdint>
+#include <memory>
+#include <vector>
 
 // local includes
 #include "src/webrtc/link_pacing.h"
@@ -77,10 +83,10 @@ TEST(WebrtcLinkPacingTest, EarnsNoCreditWhileIdle) {
   EXPECT_EQ(sent_at_once, 10);
 }
 
-TEST(WebrtcLinkPacingTest, ChargesRetransmissionsToTheLink) {
+TEST(WebrtcLinkPacingTest, HoldsWhatFollowsALargePacketGroup) {
   pacing_clock_t pacer {90'000};
   const auto start = std::chrono::steady_clock::time_point {} + 1s;
-  // 112 500 bytes resent while the pacer was not looking: ten milliseconds of link.
+  // 112 500 bytes admitted at once: ten milliseconds of link before the next packet.
   EXPECT_EQ(pacer.admit(112'500, start), std::nullopt);
   const auto due = pacer.admit(1'250, start);
   ASSERT_TRUE(due);
@@ -117,4 +123,78 @@ TEST(WebrtcLinkPacingTest, SettlesAfterKeyframesTheEncoderSentOnItsOwn) {
   gate.sent(start);
   EXPECT_FALSE(gate.request(start + 50ms));
   EXPECT_TRUE(gate.request(start + KEYFRAME_SETTLE));
+}
+
+TEST(WebrtcLinkPacingTest, WaitsLongerWhileTheTvKeepsAsking) {
+  keyframe_gate_t gate;
+  auto sent = std::chrono::steady_clock::time_point {} + 1s;
+  gate.sent(sent);
+  // Each keyframe the TV asks for again soon after doubles the wait before the next.
+  for (const auto wait : {250ms, 500ms, 1000ms, 2000ms}) {
+    ASSERT_EQ(gate.settle(), wait);
+    EXPECT_FALSE(gate.request(sent + wait - 1ms));
+    EXPECT_TRUE(gate.request(sent + wait));
+    sent += wait + 10ms;
+    gate.sent(sent);
+  }
+  EXPECT_EQ(gate.settle(), KEYFRAME_SETTLE_MAX);
+  EXPECT_TRUE(gate.request(sent + KEYFRAME_SETTLE_MAX));
+  EXPECT_EQ(gate.settle(), KEYFRAME_SETTLE_MAX);
+}
+
+TEST(WebrtcLinkPacingTest, StartsOverAfterAQuietSpell) {
+  keyframe_gate_t gate;
+  const auto sent = std::chrono::steady_clock::time_point {} + 1s;
+  gate.sent(sent);
+  EXPECT_TRUE(gate.request(sent + 300ms));
+  gate.sent(sent + 320ms);
+  EXPECT_EQ(gate.settle(), 500ms);
+  EXPECT_TRUE(gate.request(sent + 320ms + KEYFRAME_QUIET));
+  EXPECT_EQ(gate.settle(), KEYFRAME_SETTLE);
+}
+
+namespace {
+  using packet_t = std::shared_ptr<std::vector<std::uint8_t>>;
+
+  packet_t packet(std::size_t bytes) {
+    return std::make_shared<std::vector<std::uint8_t>>(bytes);
+  }
+}  // namespace
+
+TEST(WebrtcLinkPacingTest, QueuesEachRetransmissionOnce) {
+  resend_queue_t<packet_t> queue;
+  EXPECT_FALSE(queue.pending());
+  EXPECT_TRUE(queue.push(7, packet(1200)));
+  // The TV asks again for a packet that is still waiting: it is not queued twice.
+  EXPECT_TRUE(queue.push(7, packet(1200)));
+  EXPECT_TRUE(queue.push(8, packet(1200)));
+  EXPECT_TRUE(queue.pending());
+  EXPECT_EQ(queue.take().size(), 2u);
+  EXPECT_FALSE(queue.pending());
+  EXPECT_TRUE(queue.take().empty());
+  // Once sent, it may be lost again and asked for again.
+  EXPECT_TRUE(queue.push(7, packet(1200)));
+  EXPECT_EQ(queue.take().size(), 1u);
+}
+
+TEST(WebrtcLinkPacingTest, DropsRetransmissionsBeyondItsLimit) {
+  resend_queue_t<packet_t> queue {3000};
+  EXPECT_TRUE(queue.push(1, packet(1200)));
+  EXPECT_TRUE(queue.push(2, packet(1200)));
+  EXPECT_FALSE(queue.push(3, packet(1200)));
+  EXPECT_FALSE(queue.push(4, packet(1200)));
+  EXPECT_EQ(queue.take_dropped(), 2u);
+  EXPECT_EQ(queue.take_dropped(), 0u);
+  EXPECT_EQ(queue.take().size(), 2u);
+  // Taken, there is room again.
+  EXPECT_TRUE(queue.push(3, packet(1200)));
+}
+
+TEST(WebrtcLinkPacingTest, HoldsAMegabyteOfRetransmissionsByDefault) {
+  resend_queue_t<packet_t> queue;
+  std::uint16_t sequence = 0;
+  while (queue.push(sequence, packet(1024))) {
+    ++sequence;
+  }
+  EXPECT_EQ(sequence, RESEND_QUEUE_BYTES / 1024);
 }

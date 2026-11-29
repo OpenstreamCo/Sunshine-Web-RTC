@@ -13,11 +13,15 @@
 
 // standard includes
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <optional>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 namespace webrtc_stream::link_pacing {
 
@@ -71,6 +75,29 @@ namespace webrtc_stream::link_pacing {
    * the link overflowing.
    */
   constexpr std::chrono::milliseconds KEYFRAME_SETTLE {250};
+
+  /**
+   * @brief Longest wait between keyframes while the TV keeps asking for them.
+   *
+   * A TV that asks again soon after a keyframe has gone out most likely lost it on a link it
+   * overflows, and the next one would go the same way. Each such request doubles the wait, up to
+   * this, so the link gets time to drain instead of another keyframe of several megabytes.
+   */
+  constexpr std::chrono::milliseconds KEYFRAME_SETTLE_MAX {2000};
+
+  /**
+   * @brief Requests later than this after the last keyframe start the wait from @ref KEYFRAME_SETTLE again.
+   */
+  constexpr std::chrono::milliseconds KEYFRAME_QUIET {5000};
+
+  /**
+   * @brief Retransmissions waiting to be sent at most, in bytes.
+   *
+   * Retransmissions go through the pacer like the frames, so that a TV asking for thousands of
+   * packets at once does not overflow the send buffer, which is what turned one loss into
+   * thousands. Beyond this much the TV would get them too late to use, and it asks for a keyframe.
+   */
+  constexpr std::size_t RESEND_QUEUE_BYTES = 1024 * 1024;
 
   /**
    * @brief How long a requested keyframe may take to be encoded and sent before a new request
@@ -172,7 +199,8 @@ namespace webrtc_stream::link_pacing {
   };
 
   /**
-   * @brief Lets one keyframe be on its way at a time.
+   * @brief Lets one keyframe be on its way at a time, and waits longer between them while the
+   * TV keeps asking.
    */
   class keyframe_gate_t {
   public:
@@ -185,12 +213,25 @@ namespace webrtc_stream::link_pacing {
       if (_pending && now - _requested_at < KEYFRAME_PENDING_TIMEOUT) {
         return false;
       }
-      if (_sent_at && now - *_sent_at < KEYFRAME_SETTLE) {
-        return false;
+      if (_sent_at) {
+        const auto since = now - *_sent_at;
+        if (since < _settle) {
+          return false;
+        }
+        // Asked again soon after the last one: the next waits twice as long.
+        _settle = since < KEYFRAME_QUIET ? std::min<std::chrono::milliseconds>(_settle * 2, KEYFRAME_SETTLE_MAX) : KEYFRAME_SETTLE;
       }
       _pending = true;
       _requested_at = now;
       return true;
+    }
+
+    /**
+     * @brief How long after the last keyframe further requests are ignored now.
+     * @return The current wait.
+     */
+    std::chrono::milliseconds settle() const {
+      return _settle;
     }
 
     /**
@@ -206,5 +247,89 @@ namespace webrtc_stream::link_pacing {
     bool _pending = false;  ///< A keyframe has been asked of the encoder and not sent yet.
     std::chrono::steady_clock::time_point _requested_at {};  ///< When it was asked for.
     std::optional<std::chrono::steady_clock::time_point> _sent_at;  ///< When the last keyframe went out.
+    std::chrono::milliseconds _settle {KEYFRAME_SETTLE};  ///< Current wait after a keyframe.
+  };
+
+  /**
+   * @brief Retransmissions the TV asked for, waiting for the pacer.
+   *
+   * Filled on the network thread, emptied by the video sender thread. A packet already waiting is
+   * not queued twice, however often the TV asks for it, and beyond @ref RESEND_QUEUE_BYTES further
+   * requests are dropped.
+   * @tparam Packet Shared pointer to a packet with a `size()`.
+   */
+  template<class Packet>
+  class resend_queue_t {
+  public:
+    /**
+     * @brief Hold at most the given number of bytes.
+     * @param max_bytes Limit.
+     */
+    explicit resend_queue_t(std::size_t max_bytes = RESEND_QUEUE_BYTES):
+        _max_bytes {max_bytes} {
+    }
+
+    /**
+     * @brief Queue a packet to resend.
+     * @param sequence Its RTP sequence number.
+     * @param packet The packet.
+     * @return False when it was dropped because the queue is full.
+     */
+    bool push(std::uint16_t sequence, Packet packet) {
+      std::lock_guard lock(_mutex);
+      if (std::ranges::find(_sequences, sequence) != _sequences.end()) {
+        return true;
+      }
+      const auto bytes = static_cast<std::size_t>(packet->size());
+      if (_bytes + bytes > _max_bytes) {
+        ++_dropped;
+        return false;
+      }
+      _bytes += bytes;
+      _sequences.push_back(sequence);
+      _packets.push_back(std::move(packet));
+      _pending.store(true, std::memory_order_release);
+      return true;
+    }
+
+    /**
+     * @brief Whether any packet is waiting, without taking the lock.
+     * @return True when @ref take would return something.
+     */
+    bool pending() const {
+      return _pending.load(std::memory_order_acquire);
+    }
+
+    /**
+     * @brief Take every waiting packet, oldest first.
+     * @return The packets.
+     */
+    std::vector<Packet> take() {
+      std::lock_guard lock(_mutex);
+      std::vector<Packet> packets;
+      packets.swap(_packets);
+      _sequences.clear();
+      _bytes = 0;
+      _pending.store(false, std::memory_order_release);
+      return packets;
+    }
+
+    /**
+     * @brief Packets dropped because the queue was full, since the last call.
+     * @return The count.
+     */
+    std::uint64_t take_dropped() {
+      std::lock_guard lock(_mutex);
+      return std::exchange(_dropped, 0);
+    }
+
+  private:
+    std::size_t _max_bytes;  ///< Limit.
+    std::mutex _mutex;  ///< Protects everything below.
+    std::vector<Packet> _packets;  ///< Waiting packets, oldest first.
+    std::vector<std::uint16_t> _sequences;  ///< Their sequence numbers.
+    std::size_t _bytes = 0;  ///< Their size.
+    std::uint64_t _dropped = 0;  ///< Dropped since the last report.
+    std::atomic<bool> _pending {false};  ///< Whether @ref _packets is not empty.
   };
 }  // namespace webrtc_stream::link_pacing

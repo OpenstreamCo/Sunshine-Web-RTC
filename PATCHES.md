@@ -105,10 +105,10 @@ Stream parameters, chosen to match what the Gateway negotiated through moonlight
 | Slices / reference frames | 1 / 1 | No reference-frame invalidation; losses recover through NACK and PLI→IDR. |
 | Colour | Rec.709 limited (`encoderCscMode` 2); HDR: Rec.2020 PQ, 10-bit (`4`, `dynamicRange` 1) | HDR fails with an error when the captured display is not HDR, never silently SDR. |
 | Video bitrate | TV bitrate, at most 60 % of the TV's reported link, − min(512, ⅕) − min(500, ⅒) kbps | Same audio and overhead deductions as Sunshine's RTSP path, without the 20 % FEC share. The link limit leaves room for keyframes on a 100 Mbps TV port. |
-| Pacing | 800 Mbps in 1 ms bursts; 90 % of the TV's link when it reports one | Retransmissions are charged to the same budget. |
+| Pacing | 800 Mbps in 1 ms bursts; 90 % of the TV's link when it reports one | Retransmissions go through the same pacer, ahead of the frame being sent, and between frames too. |
 | RTP payload | 1380 bytes when the TV reports Ethernet or Wi-Fi, otherwise libdatachannel's 1220 | 1380 still fits a 1500-byte frame with IPv6 and every header. |
-| Retransmission history | 4096 packets | Holds a whole 4K keyframe; libdatachannel keeps 512. |
-| Keyframe requests | One keyframe on its way at a time, then 250 ms of grace | The TV repeats PLI until a keyframe arrives; one IDR per request overflowed the link. |
+| Retransmission history | 4096 packets, up to 1 MiB waiting to be resent | Holds a whole 4K keyframe; libdatachannel keeps 512. A packet already waiting is not queued twice. |
+| Keyframe requests | One keyframe on its way at a time, then 250 ms of grace, doubling up to 2 s while the TV keeps asking | The TV repeats PLI until a keyframe arrives; one IDR per request overflowed the link. Five quiet seconds start over at 250 ms. |
 | Audio | Opus stereo, 48 kHz, 5 ms packets, high quality (512 kbps) | As Moonlight requests on a LAN. |
 | RTP timestamps | From each frame's capture time | Monotonic; falls back to 1/60 s steps. |
 | IDR byte replacements | Applied before packetizing | As `stream.cpp` does for encoders without VUI parameters. |
