@@ -77,6 +77,46 @@ TEST(WebrtcProtocolTest, ParsesStartSession) {
   EXPECT_EQ(message.type, "start-session");
   EXPECT_EQ(start.app_id, "7");
   EXPECT_EQ(start.settings, settings(3840, 2160, video_codec_e::hevc, true, 50000));
+  EXPECT_EQ(start.settings.network_type, "unknown");
+  EXPECT_EQ(start.settings.link_kbps, 0);
+}
+
+TEST(WebrtcProtocolTest, ParsesTheTvsNetworkLink) {
+  const auto message = parse_client_message(
+    R"({"version":2,"type":"start-session","appId":"7",)"
+    R"("video":{"width":3840,"height":2160,"fps":60,"codec":"av1","bitrateKbps":60000,"hdr":false},)"
+    R"("audio":{"channels":2},"network":{"type":"ethernet","linkKbps":100000}})"
+  );
+  const auto &start = std::get<start_session_t>(message.payload);
+  EXPECT_EQ(start.settings.network_type, "ethernet");
+  EXPECT_EQ(start.settings.link_kbps, 100000);
+
+  const auto wifi = parse_client_message(
+    R"({"version":2,"type":"switch-session","appId":"7",)"
+    R"("video":{"width":1920,"height":1080,"fps":60,"codec":"hevc","bitrateKbps":20000,"hdr":false},)"
+    R"("audio":{"channels":2},"network":{"type":"wifi"}})"
+  );
+  EXPECT_EQ(std::get<switch_session_t>(wifi.payload).settings.network_type, "wifi");
+  EXPECT_EQ(std::get<switch_session_t>(wifi.payload).settings.link_kbps, 0);
+}
+
+TEST(WebrtcProtocolTest, TreatsAnUnknownNetworkTypeAsUnknown) {
+  const auto message = parse_client_message(
+    R"({"version":2,"type":"start-session","appId":"7",)"
+    R"("video":{"width":1920,"height":1080,"fps":60,"codec":"hevc","bitrateKbps":20000,"hdr":false},)"
+    R"("audio":{"channels":2},"network":{"type":"cellular"}})"
+  );
+  EXPECT_EQ(std::get<start_session_t>(message.payload).settings.network_type, "unknown");
+}
+
+TEST(WebrtcProtocolTest, RejectsImplausibleLinkSpeeds) {
+  const std::string prefix = R"({"version":2,"type":"start-session","appId":"7",)"
+                             R"("video":{"width":1920,"height":1080,"fps":60,"codec":"hevc","bitrateKbps":20000,"hdr":false},)"
+                             R"("audio":{"channels":2},"network":)";
+  EXPECT_EQ(protocol_error_code(prefix + R"({"type":"ethernet","linkKbps":500}})"), "unsupported-settings");
+  EXPECT_EQ(protocol_error_code(prefix + R"({"type":"ethernet","linkKbps":-1}})"), "unsupported-settings");
+  EXPECT_EQ(protocol_error_code(prefix + R"({"type":"ethernet","linkKbps":"fast"}})"), "invalid-message");
+  EXPECT_EQ(protocol_error_code(prefix + R"("ethernet"})"), "invalid-message");
 }
 
 TEST(WebrtcProtocolTest, RejectsVersionOneAndMalformedMessages) {

@@ -94,6 +94,7 @@ MSYS2 does not package libdatachannel, so Windows builds always take the FetchCo
 | `src/webrtc/protocol.{h,cpp}` | Gateway protocol version 2, ported and extended: stream settings and supported modes (now with 30/60/90/120 fps per mode), message parsing and construction, TV-shown PIN pairing and LAN discovery messages. |
 | `src/webrtc/tv_auth.{h,cpp}` | Pairing requests (the TV shows a 4-digit PIN that the Web UI approves; one attempt, 5 minutes), paired-TV store (`webrtc_tv_clients.json` in Sunshine's config directory) and HMAC-SHA256 nonce authentication. |
 | `src/webrtc/sdp.{h,cpp}` | Samsung Game Mode `imageattr`, single-codec offers, HEVC Main10 `fmtp` and level checks. |
+| `src/webrtc/link_pacing.h` | Fits the stream to the TV's link: paced rate, bitrate limit, RTP payload size, NACK history, and one keyframe on its way at a time. |
 | `src/webrtc/input_bridge.{h,cpp}` | Gamepad snapshots → Moonlight controller packets fed to `input::passthrough()`, so Sunshine's own controller emulation handles them; long-press Start mouse mode; rumble relayed to the TV. |
 
 Stream parameters, chosen to match what the Gateway negotiated through moonlight-common-c:
@@ -103,7 +104,11 @@ Stream parameters, chosen to match what the Gateway negotiated through moonlight
 | Frame rate | 60 (`framerateX100` 6000) | |
 | Slices / reference frames | 1 / 1 | No reference-frame invalidation; losses recover through NACK and PLI→IDR. |
 | Colour | Rec.709 limited (`encoderCscMode` 2); HDR: Rec.2020 PQ, 10-bit (`4`, `dynamicRange` 1) | HDR fails with an error when the captured display is not HDR, never silently SDR. |
-| Video bitrate | TV bitrate − min(512, ⅕) − min(500, ⅒) kbps | Same audio and overhead deductions as Sunshine's RTSP path, without the 20 % FEC share. |
+| Video bitrate | TV bitrate, at most 60 % of the TV's reported link, − min(512, ⅕) − min(500, ⅒) kbps | Same audio and overhead deductions as Sunshine's RTSP path, without the 20 % FEC share. The link limit leaves room for keyframes on a 100 Mbps TV port. |
+| Pacing | 800 Mbps in 1 ms bursts; 90 % of the TV's link when it reports one | Retransmissions go through the same pacer, ahead of the frame being sent, and between frames too. |
+| RTP payload | 1380 bytes when the TV reports Ethernet or Wi-Fi, otherwise libdatachannel's 1220 | 1380 still fits a 1500-byte frame with IPv6 and every header. |
+| Retransmission history | 4096 packets, up to 1 MiB waiting to be resent | Holds a whole 4K keyframe; libdatachannel keeps 512. A packet already waiting is not queued twice. |
+| Keyframe requests | One keyframe on its way at a time, then 250 ms of grace, doubling up to 2 s while the TV keeps asking | The TV repeats PLI until a keyframe arrives; one IDR per request overflowed the link. Five quiet seconds start over at 250 ms. |
 | Audio | Opus stereo, 48 kHz, 5 ms packets, high quality (512 kbps) | As Moonlight requests on a LAN. |
 | RTP timestamps | From each frame's capture time | Monotonic; falls back to 1/60 s steps. |
 | IDR byte replacements | Applied before packetizing | As `stream.cpp` does for encoders without VUI parameters. |

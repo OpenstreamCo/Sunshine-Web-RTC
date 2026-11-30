@@ -11,6 +11,7 @@
   #include <algorithm>
   #include <atomic>
   #include <chrono>
+  #include <cmath>
   #include <filesystem>
   #include <fstream>
   #include <string>
@@ -332,6 +333,258 @@ TEST(RemoteIddCaptureTest, CapturesPublishedFramesAt240Hz) {
 }
 
 /**
+ * @brief Waiting for a free image (the encoder) does not keep the driver's texture busy.
+ *
+ * The driver never waits for the shared texture: a frame that finds it held is kept aside
+ * and reaches the stream late, or not at all if a newer one replaces it.
+ */
+TEST(RemoteIddCaptureTest, DoesNotHoldDriverTextureWhileWaitingForAnImage) {
+  ComPtr<ID3D11Device> pdev;
+  ComPtr<ID3D11DeviceContext> pctx;
+  if (!create_device(pdev, pctx)) {
+    GTEST_SKIP() << "No D3D11 hardware device";
+  }
+
+  const auto session = unique_session(4);
+  osms::ridd::FramePublisher publisher(pdev, pctx, session, test_ns, nullptr);
+  frame_source_t boot;
+  ASSERT_TRUE(boot.init(pdev.Get(), 64, 64));
+  ASSERT_EQ(publisher.Publish(boot.texture.Get(), 0), osms::ridd::FramePublisher::Result::Published);
+
+  SetEnvironmentVariableW(L"OSMS_RIDD_NS", test_ns);
+  SetEnvironmentVariableW(L"OSMS_RIDD_SESSION", std::to_wstring(session).c_str());
+  auto restore_capture = config::video.capture;
+  config::video.capture = "remoteidd";
+  auto cleanup = util::fail_guard([&]() {
+    config::video.capture = restore_capture;
+    SetEnvironmentVariableW(L"OSMS_RIDD_NS", nullptr);
+    SetEnvironmentVariableW(L"OSMS_RIDD_SESSION", nullptr);
+  });
+
+  video::config_t config {1920, 1080, 60, 0, 20000, 1, 1, 0, 1, 0, 0, 0};
+  auto disp = std::dynamic_pointer_cast<platf::dxgi::display_ridd_vram_t>(platf::display(platf::mem_type_e::dxgi, "", config));
+  if (!disp) {
+    GTEST_SKIP() << "No display output to initialize the capture backend";
+  }
+
+  frame_source_t src;
+  ASSERT_TRUE(src.init(pdev.Get(), disp->width_before_rotation, disp->height_before_rotation));
+  src.paint(pctx.Get(), publisher.LastFrameId() + 1);
+  ASSERT_EQ(publisher.Publish(src.texture.Get(), 0), osms::ridd::FramePublisher::Result::Published);
+
+  // The encoder is slow to hand back an image; the session presents meanwhile.
+  std::vector<std::shared_ptr<platf::img_t>> pool;
+  auto published_while_waiting = osms::ridd::FramePublisher::Result::Failed;
+  auto pull = [&](std::shared_ptr<platf::img_t> &out) {
+    src.paint(pctx.Get(), publisher.LastFrameId() + 1);
+    published_while_waiting = publisher.Publish(src.texture.Get(), 0);
+    pool.push_back(disp->alloc_img());
+    out = pool.back();
+    return true;
+  };
+
+  std::shared_ptr<platf::img_t> img;
+  ASSERT_EQ(disp->snapshot(pull, img, 100ms, false), platf::capture_e::ok);
+  disp->release_snapshot();
+  EXPECT_EQ(published_while_waiting, osms::ridd::FramePublisher::Result::Published);
+}
+
+/**
+ * @brief The backend takes the refresh rate of its display, which only Desktop Duplication set.
+ */
+TEST(RemoteIddCaptureTest, ReadsTheDisplayRefreshRate) {
+  ComPtr<ID3D11Device> pdev;
+  ComPtr<ID3D11DeviceContext> pctx;
+  if (!create_device(pdev, pctx)) {
+    GTEST_SKIP() << "No D3D11 hardware device";
+  }
+
+  const auto session = unique_session(8);
+  osms::ridd::FramePublisher publisher(pdev, pctx, session, test_ns, nullptr);
+  frame_source_t boot;
+  ASSERT_TRUE(boot.init(pdev.Get(), 64, 64));
+  ASSERT_EQ(publisher.Publish(boot.texture.Get(), 0), osms::ridd::FramePublisher::Result::Published);
+
+  SetEnvironmentVariableW(L"OSMS_RIDD_NS", test_ns);
+  SetEnvironmentVariableW(L"OSMS_RIDD_SESSION", std::to_wstring(session).c_str());
+  auto restore_capture = config::video.capture;
+  config::video.capture = "remoteidd";
+  auto cleanup = util::fail_guard([&]() {
+    config::video.capture = restore_capture;
+    SetEnvironmentVariableW(L"OSMS_RIDD_NS", nullptr);
+    SetEnvironmentVariableW(L"OSMS_RIDD_SESSION", nullptr);
+  });
+
+  video::config_t config {1920, 1080, 60, 0, 20000, 1, 1, 0, 1, 0, 0, 0};
+  auto disp = std::dynamic_pointer_cast<platf::dxgi::display_ridd_vram_t>(platf::display(platf::mem_type_e::dxgi, "", config));
+  if (!disp) {
+    GTEST_SKIP() << "No display output to initialize the capture backend";
+  }
+
+  DXGI_OUTPUT_DESC desc {};
+  ASSERT_TRUE(SUCCEEDED(disp->output->GetDesc(&desc)));
+  DEVMODEW mode {};
+  mode.dmSize = sizeof(mode);
+  if (!EnumDisplaySettingsW(desc.DeviceName, ENUM_CURRENT_SETTINGS, &mode) || mode.dmDisplayFrequency <= 1) {
+    EXPECT_EQ(disp->display_refresh_rate.Numerator, 0u);
+    EXPECT_FALSE(disp->timestamps_on_display_ticks);
+    return;
+  }
+  EXPECT_EQ(disp->display_refresh_rate.Numerator, mode.dmDisplayFrequency);
+  EXPECT_EQ(disp->display_refresh_rate.Denominator, 1u);
+  EXPECT_EQ(disp->display_refresh_rate_rounded, static_cast<int>(mode.dmDisplayFrequency));
+  EXPECT_TRUE(disp->timestamps_on_display_ticks);
+}
+
+namespace {
+  /**
+   * @brief Stream a seat whose display runs at 120 Hz to a client at @p client_fps and collect,
+   * for each frame sent after the first few, how many display ticks its content moved on.
+   *
+   * IddCx stamps each frame with the tick it is presented on; the driver publishes it somewhat
+   * later, by an amount that varies with the load of the session (here up to 1.5 ms). Skips the
+   * calling test when there is no GPU or display to run on.
+   */
+  void stream_120hz_seat(UINT32 session, int client_fps, std::vector<long> &steps) {
+    ComPtr<ID3D11Device> pdev;
+    ComPtr<ID3D11DeviceContext> pctx;
+    if (!create_device(pdev, pctx)) {
+      GTEST_SKIP() << "No D3D11 hardware device";
+    }
+
+    osms::ridd::FramePublisher publisher(pdev, pctx, session, test_ns, nullptr);
+    frame_source_t boot;
+    ASSERT_TRUE(boot.init(pdev.Get(), 64, 64));
+    ASSERT_EQ(publisher.Publish(boot.texture.Get(), 0), osms::ridd::FramePublisher::Result::Published);
+
+    SetEnvironmentVariableW(L"OSMS_RIDD_NS", test_ns);
+    SetEnvironmentVariableW(L"OSMS_RIDD_SESSION", std::to_wstring(session).c_str());
+    auto restore_capture = config::video.capture;
+    config::video.capture = "remoteidd";
+    auto cleanup = util::fail_guard([&]() {
+      config::video.capture = restore_capture;
+      SetEnvironmentVariableW(L"OSMS_RIDD_NS", nullptr);
+      SetEnvironmentVariableW(L"OSMS_RIDD_SESSION", nullptr);
+    });
+
+    video::config_t config {1920, 1080, client_fps, 0, 20000, 1, 1, 0, 1, 0, 0, 0};
+    auto disp = std::dynamic_pointer_cast<platf::dxgi::display_ridd_vram_t>(platf::display(platf::mem_type_e::dxgi, "", config));
+    if (!disp) {
+      GTEST_SKIP() << "No display output to initialize the capture backend";
+    }
+    // The seat's display, whatever the monitor of the machine running the test.
+    disp->display_refresh_rate = {120, 1};
+    disp->display_refresh_rate_rounded = 120;
+    disp->timestamps_on_display_ticks = true;
+
+    frame_source_t src;
+    ASSERT_TRUE(src.init(pdev.Get(), disp->width_before_rotation, disp->height_before_rotation));
+    src.paint(pctx.Get(), publisher.LastFrameId() + 1);
+    ASSERT_EQ(publisher.Publish(src.texture.Get(), 0), osms::ridd::FramePublisher::Result::Published);
+
+    LARGE_INTEGER freq, qpc0;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&qpc0);
+    const auto steady0 = std::chrono::steady_clock::now();
+    const auto tick = std::chrono::nanoseconds(1'000'000'000 / 120);
+    std::atomic<bool> producing {true};
+    std::thread producer([&]() {
+      for (int i = 1; producing && i < 120 * 5; ++i) {
+        sleep_until_precise(steady0 + tick * i + std::chrono::microseconds((i * 7919) % 1500));
+        src.paint(pctx.Get(), publisher.LastFrameId() + 1);
+        publisher.Publish(src.texture.Get(), static_cast<UINT64>(qpc0.QuadPart + freq.QuadPart * i / 120));
+      }
+      producing = false;
+    });
+
+    std::vector<std::shared_ptr<platf::img_t>> pool;
+    auto pull = [&](std::shared_ptr<platf::img_t> &out) {
+      auto it = std::find_if(pool.begin(), pool.end(), [](auto &img) {
+        return img.use_count() == 1;
+      });
+      if (it == pool.end()) {
+        pool.push_back(disp->alloc_img());
+        it = pool.end() - 1;
+      }
+      out = *it;
+      return true;
+    };
+    std::vector<std::chrono::steady_clock::time_point> sent;
+    const auto wanted = static_cast<size_t>(client_fps) * 2;
+    auto push = [&](std::shared_ptr<platf::img_t> &&img, bool frame_captured) {
+      if (frame_captured && img && img->frame_timestamp) {
+        sent.push_back(*img->frame_timestamp);
+      }
+      return producing && sent.size() < wanted;
+    };
+    bool cursor = false;
+    auto status = disp->capture(push, pull, &cursor);
+    producing = false;
+    producer.join();
+
+    EXPECT_EQ(status, platf::capture_e::ok);
+    ASSERT_GE(sent.size(), wanted * 9 / 10);
+    // The first frames settle the schedule.
+    for (size_t i = 5; i < sent.size(); ++i) {
+      steps.push_back(std::lround(std::chrono::duration<double>(sent[i] - sent[i - 1]) / tick));
+    }
+  }
+}  // namespace
+
+/**
+ * @brief A seat at 120 Hz streamed at 60 fps sends every other frame, evenly spaced.
+ *
+ * Before the backend knew its refresh rate, capture() sampled a 60 fps grid that fell on the
+ * display ticks, and whether it took the odd or the even frame depended on delivery and timer
+ * jitter: the content moved one or three ticks instead of two.
+ */
+TEST(RemoteIddCaptureTest, SendsEveryOtherFrameOfA120HzSeatAt60Fps) {
+  std::vector<long> steps;
+  stream_120hz_seat(unique_session(9), 60, steps);
+  if (IsSkipped() || HasFatalFailure()) {
+    return;
+  }
+  std::string uneven;
+  for (size_t i = 0; i < steps.size(); ++i) {
+    if (steps[i] != 2) {
+      uneven += " frame " + std::to_string(i + 5) + ": " + std::to_string(steps[i]) + " ticks;";
+    }
+  }
+  // A stray scheduling delay on a busy machine may cost one; the grid got it wrong 30-50% of the time.
+  EXPECT_LE(std::ranges::count_if(steps, [](long s) {
+              return s != 2;
+            }),
+            static_cast<std::ptrdiff_t>(steps.size() / 50))
+    << uneven;
+}
+
+/**
+ * @brief A seat at 120 Hz streamed at 90 fps sends three frames out of four, in a steady 1-1-2.
+ *
+ * On the grid it sent runs of consecutive frames and then fell behind and skipped.
+ */
+TEST(RemoteIddCaptureTest, SendsThreeOfFourFramesOfA120HzSeatAt90Fps) {
+  std::vector<long> steps;
+  stream_120hz_seat(unique_session(7), 90, steps);
+  if (IsSkipped() || HasFatalFailure()) {
+    return;
+  }
+  std::string uneven;
+  std::ptrdiff_t breaks = 0;
+  for (size_t i = 0; i < steps.size(); ++i) {
+    const bool bad_step = steps[i] != 1 && steps[i] != 2;
+    const bool two_skips = i >= 1 && steps[i] == 2 && steps[i - 1] == 2;
+    const bool three_in_a_row = i >= 2 && steps[i] == 1 && steps[i - 1] == 1 && steps[i - 2] == 1;
+    if (bad_step || two_skips || three_in_a_row) {
+      ++breaks;
+      uneven += " frame " + std::to_string(i + 5) + ": " + std::to_string(steps[i]) + " ticks;";
+    }
+  }
+  // A stray scheduling delay on a busy machine may cost one; the grid broke the pattern constantly.
+  EXPECT_LE(breaks, static_cast<std::ptrdiff_t>(steps.size() / 50)) << uneven;
+}
+
+/**
  * @brief Part names map to the cells of the 2x2 grid; unknown names to none.
  */
 TEST(RemoteIddMosaicLayoutTest, MapsPartNamesToCells) {
@@ -633,5 +886,34 @@ TEST(RemoteIddCaptureTest, ReinitializesWhenMosaicLayoutChanges) {
   std::this_thread::sleep_for(300ms);
   std::shared_ptr<platf::img_t> again;
   EXPECT_EQ(mosaic->snapshot(pull, again, 10ms, false), platf::capture_e::reinit);
+}
+
+namespace {
+  void expect_rate(DXGI_RATIONAL rate, UINT numerator, UINT denominator) {
+    EXPECT_EQ(rate.Numerator, numerator);
+    EXPECT_EQ(rate.Denominator, denominator);
+  }
+}  // namespace
+
+TEST(RemoteIddCaptureRateTest, KeepsClientRateWhenRefreshRateIsUnknown) {
+  // RemoteIdd leaves the refresh rate at zero when the display does not report one.
+  expect_rate(platf::dxgi::adjust_capture_rate({0, 0}, 0, 60, {0, 0}), 60, 1);
+}
+
+TEST(RemoteIddCaptureRateTest, DoesNotDivideByAZeroRoundedRate) {
+  // A fractional refresh rate that rounds to zero used to divide by zero (issue #106).
+  expect_rate(platf::dxgi::adjust_capture_rate({1, 1000}, 0, 60, {0, 0}), 60, 1);
+  expect_rate(platf::dxgi::adjust_capture_rate({60000, 1001}, 60, 0, {0, 0}), 0, 1);
+}
+
+TEST(RemoteIddCaptureRateTest, MatchesAFractionalDisplayRate) {
+  expect_rate(platf::dxgi::adjust_capture_rate({60000, 1001}, 60, 60, {0, 0}), 60000, 1001);
+  expect_rate(platf::dxgi::adjust_capture_rate({60000, 1001}, 60, 120, {0, 0}), 120000, 1001);
+  expect_rate(platf::dxgi::adjust_capture_rate({120000, 1001}, 120, 60, {0, 0}), 120000, 2002);
+}
+
+TEST(RemoteIddCaptureRateTest, KeepsIntegralAndExactRates) {
+  expect_rate(platf::dxgi::adjust_capture_rate({120, 1}, 120, 60, {0, 0}), 60, 1);
+  expect_rate(platf::dxgi::adjust_capture_rate({60000, 1001}, 60, 60, {5994, 100}), 5994, 100);
 }
 #endif

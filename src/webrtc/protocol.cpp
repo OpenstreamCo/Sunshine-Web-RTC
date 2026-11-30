@@ -7,6 +7,7 @@
 #include <cctype>
 
 // local includes
+#include "link_pacing.h"
 #include "protocol.h"
 
 namespace webrtc_stream::protocol {
@@ -122,6 +123,12 @@ namespace webrtc_stream::protocol {
         settings.bitrate_kbps = video.at("bitrateKbps").get<int>();
         settings.hdr = video.at("hdr").get<bool>();
         settings.audio_channels = audio.at("channels").get<int>();
+        // Optional: TVs from before it send nothing, and are paced as before.
+        if (const auto network = message.find("network"); network != message.end()) {
+          const auto type = network->value("type", std::string {"unknown"});
+          settings.network_type = type == "ethernet" || type == "wifi" ? type : "unknown";
+          settings.link_kbps = network->value("linkKbps", 0);
+        }
         if (const auto error = validate_stream_settings(settings)) {
           throw protocol_error_t("unsupported-settings", *error);
         }
@@ -241,6 +248,9 @@ namespace webrtc_stream::protocol {
     }
     if (std::ranges::find(SUPPORTED_BITRATES_KBPS, settings.bitrate_kbps) == SUPPORTED_BITRATES_KBPS.end()) {
       return "Unsupported bitrate";
+    }
+    if (settings.link_kbps != 0 && (settings.link_kbps < link_pacing::MIN_LINK_KBPS || settings.link_kbps > link_pacing::MAX_LINK_KBPS)) {
+      return "Unsupported network link speed";
     }
     return std::nullopt;
   }

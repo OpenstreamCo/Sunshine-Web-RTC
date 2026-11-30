@@ -1799,6 +1799,12 @@ namespace platf {
 
   /**
    * @brief Convert the difference between two QPC readings to nanoseconds.
+   *
+   * Ticks times nanoseconds per tick (1e9 / frequency). It used to multiply by the frequency
+   * instead, which with the usual 10 MHz counter gave a hundredth of a nanosecond per tick: every
+   * frame timestamp came out as the moment of capture instead of the present, and so did the RTP
+   * timestamps and the host latency sent to clients. In floating point: ticks * 1e9 overflows
+   * int64 after about 15 minutes at 10 MHz.
    */
   std::chrono::nanoseconds qpc_time_difference(int64_t performance_counter1, int64_t performance_counter2) {
     auto get_frequency = []() {
@@ -1808,7 +1814,7 @@ namespace platf {
       return frequency.QuadPart;
     };
     if (static const double frequency = get_frequency(); frequency) {
-      return std::chrono::nanoseconds((int64_t) ((performance_counter1 - performance_counter2) * frequency / std::nano::den));
+      return std::chrono::nanoseconds((int64_t) (static_cast<double>(performance_counter1 - performance_counter2) * std::nano::den / frequency));
     }
     return {};
   }

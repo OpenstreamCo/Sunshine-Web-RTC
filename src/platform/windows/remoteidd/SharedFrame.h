@@ -115,5 +115,5 @@ inline bool RemoteIddSlotRead(const RemoteIddSharedSlot* slot, RemoteIddFrameInf
 //           RemoteIddSlotPublish(...), SetEvent(Ready).
 //   Sunshine: WaitForSingleObject(Ready) -> RemoteIddSlotRead -> AcquireSync(0) ->
 //           codifica -> ReleaseSync(0) -> SetEvent(Done).
-//   El driver NO espera a Done ni al keyed mutex (AcquireSync con timeout 0): si
+//   El driver NO espera a Done, y al keyed mutex como mucho medio milisegundo: si
 //   Sunshine va lento, se pierde el frame intermedio, nunca se bloquea la sesión.

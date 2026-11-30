@@ -201,6 +201,7 @@ set(SUNSHINE_TARGET_FILES
         "${CMAKE_SOURCE_DIR}/src/stat_trackers.cpp"
         "${CMAKE_SOURCE_DIR}/src/webrtc/input_bridge.cpp"
         "${CMAKE_SOURCE_DIR}/src/webrtc/input_bridge.h"
+        "${CMAKE_SOURCE_DIR}/src/webrtc/link_pacing.h"
         "${CMAKE_SOURCE_DIR}/src/webrtc/protocol.cpp"
         "${CMAKE_SOURCE_DIR}/src/webrtc/protocol.h"
         "${CMAKE_SOURCE_DIR}/src/webrtc/sdp.cpp"
