@@ -887,4 +887,33 @@ TEST(RemoteIddCaptureTest, ReinitializesWhenMosaicLayoutChanges) {
   std::shared_ptr<platf::img_t> again;
   EXPECT_EQ(mosaic->snapshot(pull, again, 10ms, false), platf::capture_e::reinit);
 }
+
+namespace {
+  void expect_rate(DXGI_RATIONAL rate, UINT numerator, UINT denominator) {
+    EXPECT_EQ(rate.Numerator, numerator);
+    EXPECT_EQ(rate.Denominator, denominator);
+  }
+}  // namespace
+
+TEST(RemoteIddCaptureRateTest, KeepsClientRateWhenRefreshRateIsUnknown) {
+  // RemoteIdd leaves the refresh rate at zero when the display does not report one.
+  expect_rate(platf::dxgi::adjust_capture_rate({0, 0}, 0, 60, {0, 0}), 60, 1);
+}
+
+TEST(RemoteIddCaptureRateTest, DoesNotDivideByAZeroRoundedRate) {
+  // A fractional refresh rate that rounds to zero used to divide by zero (issue #106).
+  expect_rate(platf::dxgi::adjust_capture_rate({1, 1000}, 0, 60, {0, 0}), 60, 1);
+  expect_rate(platf::dxgi::adjust_capture_rate({60000, 1001}, 60, 0, {0, 0}), 0, 1);
+}
+
+TEST(RemoteIddCaptureRateTest, MatchesAFractionalDisplayRate) {
+  expect_rate(platf::dxgi::adjust_capture_rate({60000, 1001}, 60, 60, {0, 0}), 60000, 1001);
+  expect_rate(platf::dxgi::adjust_capture_rate({60000, 1001}, 60, 120, {0, 0}), 120000, 1001);
+  expect_rate(platf::dxgi::adjust_capture_rate({120000, 1001}, 120, 60, {0, 0}), 120000, 2002);
+}
+
+TEST(RemoteIddCaptureRateTest, KeepsIntegralAndExactRates) {
+  expect_rate(platf::dxgi::adjust_capture_rate({120, 1}, 120, 60, {0, 0}), 60, 1);
+  expect_rate(platf::dxgi::adjust_capture_rate({60000, 1001}, 60, 60, {5994, 100}), 5994, 100);
+}
 #endif

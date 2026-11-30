@@ -225,32 +225,33 @@ namespace platf::dxgi {
     release_frame();
   }
 
+  DXGI_RATIONAL adjust_capture_rate(DXGI_RATIONAL display_refresh_rate, int display_refresh_rate_rounded, int client_frame_rate, DXGI_RATIONAL client_frame_rate_strict) {
+    // Use exactly the requested rate if the client sent an X100 value
+    if (client_frame_rate_strict.Numerator > 0) {
+      return client_frame_rate_strict;
+    }
+    // Adjust capture frame interval when display refresh rate is not integral but very close to requested fps.
+    // A backend that does not know the refresh rate leaves it at zero; never divide by it.
+    if (display_refresh_rate.Denominator > 1 && display_refresh_rate_rounded > 0 && client_frame_rate > 0) {
+      DXGI_RATIONAL candidate = display_refresh_rate;
+      if (client_frame_rate % display_refresh_rate_rounded == 0) {
+        candidate.Numerator *= client_frame_rate / display_refresh_rate_rounded;
+      } else if (display_refresh_rate_rounded % client_frame_rate == 0) {
+        candidate.Denominator *= display_refresh_rate_rounded / client_frame_rate;
+      }
+      double candidate_rate = (double) candidate.Numerator / candidate.Denominator;
+      // Can only decrease requested fps, otherwise client may start accumulating frames and suffer increased latency.
+      if (client_frame_rate > candidate_rate && candidate_rate / client_frame_rate > 0.99) {
+        BOOST_LOG(info) << "Adjusted capture rate to " << candidate_rate << "fps to better match display";
+        return candidate;
+      }
+    }
+
+    return {(uint32_t) client_frame_rate, 1};
+  }
+
   capture_e display_base_t::capture(const push_captured_image_cb_t &push_captured_image_cb, const pull_free_image_cb_t &pull_free_image_cb, bool *cursor) {
-    auto adjust_client_frame_rate = [&]() -> DXGI_RATIONAL {
-      // Use exactly the requested rate if the client sent an X100 value
-      if (client_frame_rate_strict.Numerator > 0) {
-        return client_frame_rate_strict;
-      }
-      // Adjust capture frame interval when display refresh rate is not integral but very close to requested fps.
-      if (display_refresh_rate.Denominator > 1) {
-        DXGI_RATIONAL candidate = display_refresh_rate;
-        if (client_frame_rate % display_refresh_rate_rounded == 0) {
-          candidate.Numerator *= client_frame_rate / display_refresh_rate_rounded;
-        } else if (display_refresh_rate_rounded % client_frame_rate == 0) {
-          candidate.Denominator *= display_refresh_rate_rounded / client_frame_rate;
-        }
-        double candidate_rate = (double) candidate.Numerator / candidate.Denominator;
-        // Can only decrease requested fps, otherwise client may start accumulating frames and suffer increased latency.
-        if (client_frame_rate > candidate_rate && candidate_rate / client_frame_rate > 0.99) {
-          BOOST_LOG(info) << "Adjusted capture rate to " << candidate_rate << "fps to better match display";
-          return candidate;
-        }
-      }
-
-      return {(uint32_t) client_frame_rate, 1};
-    };
-
-    DXGI_RATIONAL client_frame_rate_adjusted = adjust_client_frame_rate();
+    DXGI_RATIONAL client_frame_rate_adjusted = adjust_capture_rate(display_refresh_rate, display_refresh_rate_rounded, client_frame_rate, client_frame_rate_strict);
     std::optional<std::chrono::steady_clock::time_point> frame_pacing_group_start;
     uint32_t frame_pacing_group_frames = 0;
 

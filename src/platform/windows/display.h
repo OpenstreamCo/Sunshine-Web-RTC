@@ -381,8 +381,8 @@ namespace platf::dxgi {
     int width_before_rotation;  ///< Width before rotation.
     int height_before_rotation;  ///< Height before rotation.
 
-    int client_frame_rate;  ///< Client frame rate.
-    DXGI_RATIONAL client_frame_rate_strict;  ///< Client frame rate strict.
+    int client_frame_rate = 0;  ///< Client frame rate.
+    DXGI_RATIONAL client_frame_rate_strict {};  ///< Client frame rate strict.
 
     DXGI_FORMAT capture_format;  ///< Capture format.
     D3D_FEATURE_LEVEL feature_level;  ///< Feature level.
@@ -967,6 +967,21 @@ namespace platf::dxgi {
    * @return Rectangle of the part.
    */
   mosaic_rect_t mosaic_rect(int cells, int canvas_width, int canvas_height);
+
+  /**
+   * @brief Capture rate for a client frame rate on a display refresh rate.
+   *
+   * An exact X100 client rate is used as is. On a display with a fractional refresh rate
+   * (e.g. 59.94 Hz) a client rate just above it is lowered to match. A refresh rate the
+   * backend does not know (zero) keeps the client rate.
+   *
+   * @param display_refresh_rate Display refresh rate, or zero when unknown.
+   * @param display_refresh_rate_rounded Display refresh rate rounded, or zero when unknown.
+   * @param client_frame_rate Client frame rate.
+   * @param client_frame_rate_strict Exact client frame rate, or zero.
+   * @return Capture rate.
+   */
+  DXGI_RATIONAL adjust_capture_rate(DXGI_RATIONAL display_refresh_rate, int display_refresh_rate_rounded, int client_frame_rate, DXGI_RATIONAL client_frame_rate_strict);
 
   /**
    * Display backend that reads the frames published by the OpenStreamMS RemoteIdd driver.
