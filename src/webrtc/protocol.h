@@ -62,6 +62,14 @@ namespace webrtc_stream::protocol {
     int audio_channels = 2;  ///< Audio channel count; only stereo is supported.
     std::string network_type = "unknown";  ///< How the TV is connected: "ethernet", "wifi" or "unknown".
     int link_kbps = 0;  ///< The TV's network link in kilobits per second, or 0 when it does not know it.
+    /**
+     * @brief Largest playout delay the TV allows, in milliseconds; 0 asks for zero playout delay.
+     *
+     * Chromium renders WebRTC video with its low-latency renderer, which queues a few frames and
+     * shows one per refresh, only when the playout delay extension carries a minimum of 0 and a
+     * maximum above 0. A maximum of 0 shows each frame the moment it is decoded.
+     */
+    int playout_delay_max_ms = 0;
 
     /**
      * @brief Compare two settings field by field.
@@ -76,6 +84,16 @@ namespace webrtc_stream::protocol {
    * The TV offers only the rates its own decoder reports it can sustain.
    */
   constexpr std::array SUPPORTED_FRAME_RATES {30, 60, 90, 120};
+
+  /**
+   * @brief Largest playout delay a TV may ask for; above it Chromium leaves its low-latency renderer.
+   */
+  constexpr int MAX_PLAYOUT_DELAY_MS = 500;
+
+  /**
+   * @brief Steps of the playout delay extension.
+   */
+  constexpr int PLAYOUT_DELAY_STEP_MS = 10;
 
   /**
    * @brief Frame rate a TV uses when it does not choose one; older TV apps always send it.

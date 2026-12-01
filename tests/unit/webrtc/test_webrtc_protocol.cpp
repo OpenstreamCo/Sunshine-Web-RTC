@@ -100,6 +100,19 @@ TEST(WebrtcProtocolTest, ParsesTheTvsNetworkLink) {
   EXPECT_EQ(std::get<switch_session_t>(wifi.payload).settings.link_kbps, 0);
 }
 
+TEST(WebrtcProtocolTest, ParsesTheTvsPlayoutDelay) {
+  const std::string prefix = R"({"version":2,"type":"start-session","appId":"7",)"
+                             R"("video":{"width":3840,"height":2160,"fps":60,"codec":"av1","bitrateKbps":60000,"hdr":false)";
+  const auto none = parse_client_message(prefix + R"(},"audio":{"channels":2}})");
+  EXPECT_EQ(std::get<start_session_t>(none.payload).settings.playout_delay_max_ms, 0);
+  const auto queue = parse_client_message(prefix + R"(,"playoutDelayMaxMs":50},"audio":{"channels":2}})");
+  EXPECT_EQ(std::get<start_session_t>(queue.payload).settings.playout_delay_max_ms, 50);
+  EXPECT_EQ(protocol_error_code(prefix + R"(,"playoutDelayMaxMs":510},"audio":{"channels":2}})"), "unsupported-settings");
+  EXPECT_EQ(protocol_error_code(prefix + R"(,"playoutDelayMaxMs":-10},"audio":{"channels":2}})"), "unsupported-settings");
+  EXPECT_EQ(protocol_error_code(prefix + R"(,"playoutDelayMaxMs":25},"audio":{"channels":2}})"), "unsupported-settings");
+  EXPECT_EQ(protocol_error_code(prefix + R"(,"playoutDelayMaxMs":"50"},"audio":{"channels":2}})"), "invalid-message");
+}
+
 TEST(WebrtcProtocolTest, TreatsAnUnknownNetworkTypeAsUnknown) {
   const auto message = parse_client_message(
     R"({"version":2,"type":"start-session","appId":"7",)"

@@ -190,6 +190,15 @@ TEST(WebrtcLinkPacingTest, DropsRetransmissionsBeyondItsLimit) {
   EXPECT_TRUE(queue.push(3, packet(1200)));
 }
 
+TEST(WebrtcLinkPacingTest, CountsRetransmissionsThatCouldNotBeSent) {
+  resend_queue_t<packet_t> queue;
+  // A packet libsrtp will no longer protect is counted with the ones the queue had no room for.
+  queue.count_dropped();
+  queue.count_dropped();
+  EXPECT_EQ(queue.take_dropped(), 2u);
+  EXPECT_EQ(queue.take_dropped(), 0u);
+}
+
 TEST(WebrtcLinkPacingTest, HoldsAMegabyteOfRetransmissionsByDefault) {
   resend_queue_t<packet_t> queue;
   std::uint16_t sequence = 0;
