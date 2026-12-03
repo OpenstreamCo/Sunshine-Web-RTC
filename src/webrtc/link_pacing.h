@@ -315,7 +315,15 @@ namespace webrtc_stream::link_pacing {
     }
 
     /**
-     * @brief Packets dropped because the queue was full, since the last call.
+     * @brief Count a requested packet that could not be sent after all.
+     */
+    void count_dropped() {
+      std::lock_guard lock(_mutex);
+      ++_dropped;
+    }
+
+    /**
+     * @brief Packets dropped because the queue was full or they could not be sent, since the last call.
      * @return The count.
      */
     std::uint64_t take_dropped() {

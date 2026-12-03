@@ -93,8 +93,11 @@ works as is. Sunshine implements it as follows:
   stored in `webrtc_tv_clients.json` in Sunshine's configuration directory.
 - **Latency.** Video packets carry the WebRTC playout-delay extension set to zero, which TVs that accept
   it in their answer honour by showing each frame the moment it is decoded, with no jitter buffer
-  smoothing. Audio is sent in a media stream of its own, so the TV does not hold the picture back to
-  keep lip sync. `tests/webrtc_e2e` measures the result from screen to screen.
+  smoothing. A TV may instead send `video.playoutDelayMaxMs` (0 to 500 ms, in steps of 10; the client's
+  *Video path → Renderer queue*): the extension then carries a minimum of 0 and that maximum, and Chromium
+  renders with its low-latency renderer, which queues a few frames and shows one per refresh. Audio is sent
+  in a media stream of its own, so the TV does not hold the picture back to keep lip sync.
+  `tests/webrtc_e2e` measures the result from screen to screen.
 
 ## Web UI API
 

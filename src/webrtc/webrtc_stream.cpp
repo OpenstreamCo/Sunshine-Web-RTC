@@ -417,7 +417,14 @@ namespace webrtc_stream {
        */
       void send_resends(const rtc::message_callback &send) {
         for (auto &packet : _resends->take()) {
-          send_paced(std::move(packet), send);
+          try {
+            send_paced(std::move(packet), send);
+          } catch (const std::exception &) {
+            // libsrtp protects a packet again only within its replay window (1024 packets). At
+            // 100 Mbps that is about a tenth of a second, and a request for an older packet made
+            // the transport throw, which ended the whole stream. The packet is simply too late.
+            _resends->count_dropped();
+          }
         }
       }
 
@@ -2024,13 +2031,20 @@ namespace webrtc_stream {
           }
         }
         // Zero playout delay: the TV decodes and shows every frame the moment it is complete,
-        // instead of holding it for its own jitter estimate, as Stadia did. Set before the
-        // connection opens, so the video sender only ever reads it.
+        // instead of holding it for its own jitter estimate, as Stadia did. With a maximum above
+        // zero, which the TV may ask for, Chromium uses its low-latency renderer instead: a few
+        // frames may queue, and one is shown per refresh. Set before the connection opens, so the
+        // video sender only ever reads it.
         if (const auto id = sdp::video_extension_id(answer.sdp, sdp::PLAYOUT_DELAY_EXTENSION_URI)) {
+          const auto max_ms = stream->settings.playout_delay_max_ms;
           stream->video_rtp->playoutDelayId = static_cast<std::uint8_t>(*id);
           stream->video_rtp->playoutDelayMin = 0;
-          stream->video_rtp->playoutDelayMax = 0;
-          BOOST_LOG(info) << "WebRTC: TV accepted zero playout delay (extension "sv << *id << ')';
+          stream->video_rtp->playoutDelayMax = static_cast<std::uint16_t>(max_ms / protocol::PLAYOUT_DELAY_STEP_MS);
+          if (max_ms > 0) {
+            BOOST_LOG(info) << "WebRTC: TV accepted playout delay 0 to "sv << max_ms << " ms, low-latency renderer (extension "sv << *id << ')';
+          } else {
+            BOOST_LOG(info) << "WebRTC: TV accepted zero playout delay (extension "sv << *id << ')';
+          }
         } else {
           stream->video_rtp->playoutDelayId = 0;
           BOOST_LOG(info) << "WebRTC: TV did not negotiate playout delay; it keeps its jitter buffer"sv;

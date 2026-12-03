@@ -123,6 +123,8 @@ namespace webrtc_stream::protocol {
         settings.bitrate_kbps = video.at("bitrateKbps").get<int>();
         settings.hdr = video.at("hdr").get<bool>();
         settings.audio_channels = audio.at("channels").get<int>();
+        // Optional: TVs from before it send nothing and keep zero playout delay.
+        settings.playout_delay_max_ms = video.value("playoutDelayMaxMs", 0);
         // Optional: TVs from before it send nothing, and are paced as before.
         if (const auto network = message.find("network"); network != message.end()) {
           const auto type = network->value("type", std::string {"unknown"});
@@ -251,6 +253,10 @@ namespace webrtc_stream::protocol {
     }
     if (settings.link_kbps != 0 && (settings.link_kbps < link_pacing::MIN_LINK_KBPS || settings.link_kbps > link_pacing::MAX_LINK_KBPS)) {
       return "Unsupported network link speed";
+    }
+    if (settings.playout_delay_max_ms < 0 || settings.playout_delay_max_ms > MAX_PLAYOUT_DELAY_MS
+        || settings.playout_delay_max_ms % PLAYOUT_DELAY_STEP_MS != 0) {
+      return "Unsupported playout delay";
     }
     return std::nullopt;
   }
