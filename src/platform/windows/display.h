@@ -1024,8 +1024,9 @@ namespace platf::dxgi {
    *
    * HDR: a seat in HDR publishes FP16 scRGB frames and its display reports HDR10, so the
    * stream is HDR for clients that ask for it (scRGB to PQ) and SDR otherwise (scRGB to
-   * sRGB), as with Desktop Duplication. The mosaic canvas is 8-bit: an HDR seat is not
-   * shown in a mosaic.
+   * sRGB), as with Desktop Duplication. The mosaic canvas is 8-bit and the mosaic stream
+   * SDR: the part of a seat in HDR is converted to SDR on the way (scRGB at the seats' SDR
+   * white level to sRGB), so seats in SDR and in HDR can share a mosaic.
    */
   class display_ridd_vram_t: public display_vram_t {
   public:
@@ -1056,6 +1057,13 @@ namespace platf::dxgi {
      * @return Capture status after releasing the current snapshot.
      */
     capture_e release_snapshot() override;
+
+    /**
+     * @brief Whether the stream can be HDR: a seat's own display decides; a mosaic is SDR.
+     *
+     * @return True when not a mosaic and the seat's display is in HDR.
+     */
+    bool is_hdr() override;
 
     /**
      * @brief Mosaic canvas, for tests and diagnostics.
@@ -1094,7 +1102,11 @@ namespace platf::dxgi {
       std::chrono::steady_clock::time_point next_open;  ///< When to retry opening the slot.
       texture2d_t waiting;  ///< Image shown until the session publishes a frame; null = black.
       bool showing_waiting = false;  ///< The waiting image is on the canvas.
-      bool format_reported = false;  ///< A frame the 8-bit canvas cannot take (an HDR seat) was logged.
+      bool format_reported = false;  ///< A frame in a format the mosaic cannot take was logged.
+      texture2d_t hdr_copy;  ///< FP16 copy of the visible part of a frame from a seat in HDR.
+      shader_res_t hdr_view;  ///< Shader view of hdr_copy, to convert it onto the canvas.
+      UINT hdr_width = 0;  ///< Size of hdr_copy.
+      UINT hdr_height = 0;  ///< Size of hdr_copy.
     };
 
     /**
@@ -1124,6 +1136,20 @@ namespace platf::dxgi {
      */
     void draw_waiting(mosaic_tile_t &tile);
     /**
+     * @brief Build the shaders that put FP16 (HDR) frames on the 8-bit canvas.
+     * @return True when ready; without them the parts of seats in HDR stay black.
+     */
+    bool init_hdr_conversion();
+    /**
+     * @brief Convert the visible part of an FP16 frame onto the part of a tile on the canvas.
+     * @param tile Tile whose seat publishes FP16 frames.
+     * @param src The frame (the driver's texture, held by the caller).
+     * @param width Width to copy: the frame cropped to the part.
+     * @param height Height to copy: the frame cropped to the part.
+     * @return False when the copy texture could not be made.
+     */
+    bool draw_hdr_frame(mosaic_tile_t &tile, ID3D11Texture2D *src, UINT width, UINT height);
+    /**
      * @brief Snapshot in mosaic mode: copy the tiles that changed and then the canvas.
      */
     capture_e mosaic_snapshot(const pull_free_image_cb_t &pull_free_image_cb, std::shared_ptr<platf::img_t> &img_out, std::chrono::milliseconds timeout);
@@ -1131,7 +1157,12 @@ namespace platf::dxgi {
     std::unique_ptr<osms::ridd::FrameConsumer> consumer;  ///< Reader of the RemoteIdd frame slot (single-session mode).
     std::vector<mosaic_tile_t> tiles;  ///< Sessions of the mosaic; empty in single-session mode.
     texture2d_t canvas;  ///< Mosaic canvas, the size of the stream.
-    render_target_t canvas_rt;  ///< Render target view of the canvas, to clear it.
+    render_target_t canvas_rt;  ///< Render target view of the canvas, to clear it and draw HDR parts.
+    vs_t hdr_vs;  ///< Full-part triangle for the HDR conversion.
+    ps_t hdr_ps;  ///< scRGB to sRGB at the seats' SDR white level.
+    buf_t hdr_scale;  ///< Constant buffer: 80 nits over the SDR white level.
+    sampler_state_t hdr_sampler;  ///< Point sampler: the part is copied pixel for pixel.
+    bool hdr_ready = false;  ///< init_hdr_conversion() succeeded.
     bool compose_now = false;  ///< Compose without waiting for a new frame (after init or a clear).
     std::string layout;  ///< Content of osms-mosaic.txt when this display was built.
     std::chrono::steady_clock::time_point next_layout_check;  ///< Throttle for layout_changed().

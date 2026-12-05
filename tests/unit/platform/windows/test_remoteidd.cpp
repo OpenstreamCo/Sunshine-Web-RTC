@@ -1053,9 +1053,10 @@ TEST(RemoteIddCaptureTest, StopsOnAnUnsupportedFrameFormat) {
 }
 
 /**
- * @brief The mosaic canvas is 8-bit: a seat in HDR keeps its part black and the others go on.
+ * @brief The mosaic canvas is 8-bit: a seat in HDR is converted to SDR (its SDR white, scRGB
+ * 2.5 at 200 nits, becomes 255) next to an SDR seat, and the mosaic stream is SDR.
  */
-TEST(RemoteIddCaptureTest, LeavesAnHdrSeatOutOfAMosaic) {
+TEST(RemoteIddCaptureTest, ConvertsAnHdrSeatToSdrInAMosaic) {
   ComPtr<ID3D11Device> pdev;
   ComPtr<ID3D11DeviceContext> pctx;
   if (!create_device(pdev, pctx)) {
@@ -1071,7 +1072,9 @@ TEST(RemoteIddCaptureTest, LeavesAnHdrSeatOutOfAMosaic) {
   ASSERT_TRUE(host_src.init(pdev.Get(), 64, 64));
   ASSERT_TRUE(guest_src.init(pdev.Get(), 64, 64, DXGI_FORMAT_R16G16B16A16_FLOAT));
   host_src.paint(pctx.Get(), 11);
-  guest_src.paint(pctx.Get(), 22);
+  // scRGB: red at the SDR white (200 nits), green at half of it in linear light, no blue.
+  const float hdr_color[4] = {2.5f, 1.25f, 0.0f, 1.0f};
+  pctx->ClearRenderTargetView(guest_src.rtv.Get(), hdr_color);
   ASSERT_EQ(host_pub.Publish(host_src.texture.Get(), 0), osms::ridd::FramePublisher::Result::Published);
   ASSERT_EQ(guest_pub.Publish(guest_src.texture.Get(), 0), osms::ridd::FramePublisher::Result::Published);
 
@@ -1085,13 +1088,19 @@ TEST(RemoteIddCaptureTest, LeavesAnHdrSeatOutOfAMosaic) {
   }
   ASSERT_NE(disp->canvas_texture(), nullptr);
 
+  EXPECT_FALSE(disp->is_hdr());
+
   std::shared_ptr<platf::img_t> img;
   ASSERT_EQ(next_snapshot(*disp, img), platf::capture_e::ok);
   EXPECT_EQ(img->pixel_pitch, 4);
-  EXPECT_EQ(read_id_at(disp->canvas_texture(), 32, 32), 0u);  // guest in HDR, left: black
+  // Guest in HDR, left: red 255, green sRGB(0.5) = 0.735 (187 or 188), blue 0.
+  const auto guest_px = read_id_at(disp->canvas_texture(), 32, 32);
+  EXPECT_EQ(guest_px & 0xFF, 255u);
+  EXPECT_NEAR(static_cast<double>((guest_px >> 8) & 0xFF), 187.5, 1.0);
+  EXPECT_EQ((guest_px >> 16) & 0xFF, 0u);
   EXPECT_EQ(read_id_at(disp->canvas_texture(), 96, 32), 11u);  // host, right
 
-  // The guest keeps presenting HDR frames: the host still gets through.
+  // The guest goes on presenting HDR frames and the host still gets through.
   ASSERT_EQ(guest_pub.Publish(guest_src.texture.Get(), 0), osms::ridd::FramePublisher::Result::Published);
   host_src.paint(pctx.Get(), 33);
   ASSERT_EQ(host_pub.Publish(host_src.texture.Get(), 0), osms::ridd::FramePublisher::Result::Published);

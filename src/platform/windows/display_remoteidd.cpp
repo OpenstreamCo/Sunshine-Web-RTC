@@ -17,6 +17,8 @@
 #include <vector>
 
 // local includes
+#include <d3dcompiler.h>
+
 #include "display.h"
 #include "misc.h"
 #include "remoteidd/FrameConsumer.h"
@@ -185,6 +187,65 @@ namespace platf::dxgi {
     };
   }
 
+  namespace {
+    /**
+     * SDR white level of a seat in HDR: OpenStreamMS' RemoteIdd sets it to 200 nits
+     * (kHdrSdrWhiteNits in Driver.cpp). DWM composes SDR content at that level, so scRGB
+     * 200/80 = 2.5 is the white of the desktop and of SDR apps.
+     */
+    constexpr float seat_sdr_white_nits = 200.0f;
+
+    /**
+     * Puts an FP16 scRGB frame on the 8-bit sRGB canvas: back to the SDR range (80 nits over
+     * the SDR white level), clipped to [0, 1] (HDR highlights and colours outside Rec. 709)
+     * and sRGB-encoded, as an SDR seat's swapchain stores it. Compiled here rather than
+     * shipped as a shader file: a missing file would stop every capture at startup.
+     */
+    constexpr std::string_view hdr_to_sdr_hlsl = R"(
+struct vertex_t {
+  float4 pos : SV_Position;
+  float2 uv : TEXCOORD0;
+};
+
+vertex_t main_vs(uint id : SV_VertexID) {
+  // One triangle that covers the viewport: uv (0,0) top left, (1,1) bottom right.
+  vertex_t v;
+  float2 uv = float2((id << 1) & 2, id & 2);
+  v.pos = float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
+  v.uv = uv;
+  return v;
+}
+
+Texture2D frame_texture : register(t0);
+SamplerState point_sampler : register(s0);
+cbuffer scale_cbuffer : register(b0) {
+  float sdr_scale;
+};
+
+float3 srgb_encode(float3 c) {
+  return c <= 0.0031308 ? c * 12.92 : 1.055 * pow(c, 1.0 / 2.4) - 0.055;
+}
+
+float4 main_ps(vertex_t input) : SV_Target {
+  float3 rgb = saturate(frame_texture.Sample(point_sampler, input.uv).rgb * sdr_scale);
+  return float4(srgb_encode(rgb), 1);
+}
+)";
+
+    blob_t compile_hdr_to_sdr(const char *entry, const char *target) {
+      ID3DBlob *code = nullptr;
+      ID3DBlob *errors = nullptr;
+      auto status = D3DCompile(hdr_to_sdr_hlsl.data(), hdr_to_sdr_hlsl.size(), "mosaic_hdr_to_sdr", nullptr, nullptr, entry, target, D3DCOMPILE_ENABLE_STRICTNESS, 0, &code, &errors);
+      blob_t error_blob {errors};
+      if (FAILED(status)) {
+        BOOST_LOG(error) << "RemoteIdd mosaic: HDR conversion shader ["sv << entry << "] did not compile: "sv
+                         << (errors ? std::string_view(static_cast<const char *>(errors->GetBufferPointer()), errors->GetBufferSize()) : "no message"sv);
+        return blob_t {};
+      }
+      return blob_t {code};
+    }
+  }  // namespace
+
   bool ridd_capture_format_supported(DXGI_FORMAT format) {
     switch (format) {
       case DXGI_FORMAT_R16G16B16A16_FLOAT:
@@ -292,6 +353,7 @@ namespace platf::dxgi {
     }
     canvas_rt.reset(raw_rt);
     clear_canvas();
+    hdr_ready = init_hdr_conversion();
 
     for (auto &tile : tiles) {
       if (tile.session) {
@@ -300,6 +362,115 @@ namespace platf::dxgi {
     }
     BOOST_LOG(info) << "RemoteIdd mosaic: "sv << tiles.size() << " sessions on a "sv << canvas_w << 'x' << canvas_h << " canvas"sv;
     return 0;
+  }
+
+  bool display_ridd_vram_t::is_hdr() {
+    // The mosaic canvas is 8-bit sRGB whatever the host seat's display is.
+    return tiles.empty() && display_vram_t::is_hdr();
+  }
+
+  bool display_ridd_vram_t::init_hdr_conversion() {
+    auto vs_code = compile_hdr_to_sdr("main_vs", "vs_5_0");
+    auto ps_code = compile_hdr_to_sdr("main_ps", "ps_5_0");
+    if (!vs_code || !ps_code) {
+      return false;
+    }
+    ID3D11VertexShader *vs = nullptr;
+    ID3D11PixelShader *ps = nullptr;
+    if (FAILED(device->CreateVertexShader(vs_code->GetBufferPointer(), vs_code->GetBufferSize(), nullptr, &vs))) {
+      BOOST_LOG(error) << "RemoteIdd mosaic: failed to create the HDR conversion vertex shader"sv;
+      return false;
+    }
+    hdr_vs.reset(vs);
+    if (FAILED(device->CreatePixelShader(ps_code->GetBufferPointer(), ps_code->GetBufferSize(), nullptr, &ps))) {
+      BOOST_LOG(error) << "RemoteIdd mosaic: failed to create the HDR conversion pixel shader"sv;
+      return false;
+    }
+    hdr_ps.reset(ps);
+
+    const float scale[4] {80.0f / seat_sdr_white_nits, 0.0f, 0.0f, 0.0f};  // a constant buffer is 16 bytes
+    D3D11_BUFFER_DESC buffer {};
+    buffer.ByteWidth = sizeof(scale);
+    buffer.Usage = D3D11_USAGE_IMMUTABLE;
+    buffer.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    D3D11_SUBRESOURCE_DATA buffer_data {scale, 0, 0};
+    ID3D11Buffer *raw_buffer = nullptr;
+    if (FAILED(device->CreateBuffer(&buffer, &buffer_data, &raw_buffer))) {
+      BOOST_LOG(error) << "RemoteIdd mosaic: failed to create the HDR conversion constant buffer"sv;
+      return false;
+    }
+    hdr_scale.reset(raw_buffer);
+
+    D3D11_SAMPLER_DESC sampler {};
+    sampler.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+    sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sampler.ComparisonFunc = D3D11_COMPARISON_NEVER;
+    sampler.MaxLOD = D3D11_FLOAT32_MAX;
+    ID3D11SamplerState *raw_sampler = nullptr;
+    if (FAILED(device->CreateSamplerState(&sampler, &raw_sampler))) {
+      BOOST_LOG(error) << "RemoteIdd mosaic: failed to create the HDR conversion sampler"sv;
+      return false;
+    }
+    hdr_sampler.reset(raw_sampler);
+    return true;
+  }
+
+  bool display_ridd_vram_t::draw_hdr_frame(mosaic_tile_t &tile, ID3D11Texture2D *src, UINT width, UINT height) {
+    // The driver's texture is shared and held only briefly: copy the visible part (same
+    // format) and convert the copy.
+    if (!tile.hdr_copy || tile.hdr_width != width || tile.hdr_height != height) {
+      tile.hdr_view.reset();
+      tile.hdr_copy.reset();
+      D3D11_TEXTURE2D_DESC desc {};
+      desc.Width = width;
+      desc.Height = height;
+      desc.MipLevels = 1;
+      desc.ArraySize = 1;
+      desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+      desc.SampleDesc.Count = 1;
+      desc.Usage = D3D11_USAGE_DEFAULT;
+      desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+      ID3D11Texture2D *raw = nullptr;
+      if (FAILED(device->CreateTexture2D(&desc, nullptr, &raw))) {
+        return false;
+      }
+      tile.hdr_copy.reset(raw);
+      ID3D11ShaderResourceView *view = nullptr;
+      if (FAILED(device->CreateShaderResourceView(raw, nullptr, &view))) {
+        tile.hdr_copy.reset();
+        return false;
+      }
+      tile.hdr_view.reset(view);
+      tile.hdr_width = width;
+      tile.hdr_height = height;
+    }
+
+    D3D11_BOX box {0, 0, 0, width, height, 1};
+    device_ctx->CopySubresourceRegion(tile.hdr_copy.get(), 0, 0, 0, 0, src, 0, &box);
+
+    device_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    device_ctx->IASetInputLayout(nullptr);
+    device_ctx->VSSetShader(hdr_vs.get(), nullptr, 0);
+    device_ctx->PSSetShader(hdr_ps.get(), nullptr, 0);
+    ID3D11Buffer *scale = hdr_scale.get();
+    device_ctx->PSSetConstantBuffers(0, 1, &scale);
+    ID3D11SamplerState *sampler = hdr_sampler.get();
+    device_ctx->PSSetSamplers(0, 1, &sampler);
+    ID3D11ShaderResourceView *view = tile.hdr_view.get();
+    device_ctx->PSSetShaderResources(0, 1, &view);
+    ID3D11RenderTargetView *target = canvas_rt.get();
+    device_ctx->OMSetRenderTargets(1, &target, nullptr);
+    device_ctx->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFFu);
+    device_ctx->RSSetState(nullptr);
+    D3D11_VIEWPORT viewport {static_cast<float>(tile.x), static_cast<float>(tile.y), static_cast<float>(width), static_cast<float>(height), 0.0f, 1.0f};
+    device_ctx->RSSetViewports(1, &viewport);
+    device_ctx->Draw(3, 0);
+
+    // Unbind, so the copy can be written again and the canvas copied out.
+    ID3D11ShaderResourceView *no_view = nullptr;
+    device_ctx->PSSetShaderResources(0, 1, &no_view);
+    device_ctx->OMSetRenderTargets(0, nullptr, nullptr);
+    return true;
   }
 
   void display_ridd_vram_t::read_refresh_rate() {

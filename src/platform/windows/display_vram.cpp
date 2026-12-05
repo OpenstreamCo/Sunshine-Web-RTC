@@ -2065,9 +2065,13 @@ namespace platf::dxgi {
         tile.consumer->Release();
       });
 
-      if (static_cast<DXGI_FORMAT>(frame.DxgiFormat) != capture_format) {
+      // An SDR seat's frames are copied as they are; a seat in HDR (FP16 scRGB) is converted
+      // to SDR onto the 8-bit canvas.
+      const auto format = static_cast<DXGI_FORMAT>(frame.DxgiFormat);
+      const bool hdr_frame = format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+      if (format != capture_format && !(hdr_frame && hdr_ready)) {
         if (!std::exchange(tile.format_reported, true)) {
-          BOOST_LOG(warning) << "RemoteIdd mosaic: session "sv << tile.session << " publishes "sv << dxgi_format_to_string(static_cast<DXGI_FORMAT>(frame.DxgiFormat)) << " frames; a mosaic only shows SDR seats"sv;
+          BOOST_LOG(warning) << "RemoteIdd mosaic: session "sv << tile.session << " publishes "sv << dxgi_format_to_string(format) << " frames, which the mosaic cannot show"sv;
         }
         continue;
       }
@@ -2085,8 +2089,19 @@ namespace platf::dxgi {
 
       // Sessions are reconnected to the size of their part; while one is not (yet), it
       // is cropped to its part rather than scaled.
-      D3D11_BOX box {0, 0, 0, std::min<UINT>(frame.Width, tile.width), std::min<UINT>(frame.Height, tile.height), 1};
-      device_ctx->CopySubresourceRegion(canvas.get(), 0, tile.x, tile.y, 0, src.get(), 0, &box);
+      const auto part_width = std::min<UINT>(frame.Width, tile.width);
+      const auto part_height = std::min<UINT>(frame.Height, tile.height);
+      if (hdr_frame) {
+        if (!draw_hdr_frame(tile, src.get(), part_width, part_height)) {
+          if (!std::exchange(tile.format_reported, true)) {
+            BOOST_LOG(warning) << "RemoteIdd mosaic: no room to convert the HDR frames of session "sv << tile.session;
+          }
+          continue;
+        }
+      } else {
+        D3D11_BOX box {0, 0, 0, part_width, part_height, 1};
+        device_ctx->CopySubresourceRegion(canvas.get(), 0, tile.x, tile.y, 0, src.get(), 0, &box);
+      }
       tile.showing_waiting = false;
       tile.last_frame = frame.FrameId;
       newest_qpc = std::max<uint64_t>(newest_qpc, frame.QpcPresent);
