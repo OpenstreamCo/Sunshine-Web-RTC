@@ -76,6 +76,11 @@ uint64_t FrameConsumer::LatestFrameId() const
     return m_slot && RemoteIddSlotRead(m_slot, &f) ? f.FrameId : 0;
 }
 
+bool FrameConsumer::LatestFrame(RemoteIddFrameInfo* info) const
+{
+    return m_slot && RemoteIddSlotRead(m_slot, info) && info->FrameId;
+}
+
 bool FrameConsumer::OpenTexture(const RemoteIddFrameInfo& info)
 {
     if (m_texture && info.ProducerPid == m_producerPid && info.TextureGeneration == m_generation)

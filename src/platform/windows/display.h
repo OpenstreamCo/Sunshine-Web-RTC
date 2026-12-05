@@ -998,6 +998,18 @@ namespace platf::dxgi {
   DXGI_RATIONAL adjust_capture_rate(DXGI_RATIONAL display_refresh_rate, int display_refresh_rate_rounded, int client_frame_rate, DXGI_RATIONAL client_frame_rate_strict);
 
   /**
+   * @brief Whether the RemoteIdd capture takes frames of a DXGI format.
+   *
+   * The driver publishes the format of the IddCx swapchain: 8-bit BGRA for an SDR seat and
+   * FP16 scRGB for a seat in HDR (IddCx 1.10). Both go through the same shaders as Desktop
+   * Duplication frames of that format.
+   *
+   * @param format Format of the published frames.
+   * @return True for FP16 scRGB and the 8-bit RGB formats.
+   */
+  bool ridd_capture_format_supported(DXGI_FORMAT format);
+
+  /**
    * Display backend that reads the frames published by the OpenStreamMS RemoteIdd driver.
    *
    * The driver copies every swapchain buffer into a shared texture (NT handle + keyed
@@ -1009,6 +1021,11 @@ namespace platf::dxgi {
    * session and at least one more, the stream becomes a canvas split like a 2x2 grid and
    * every listed session is copied into its part. Mouse input is offset so that it lands
    * in this session's part.
+   *
+   * HDR: a seat in HDR publishes FP16 scRGB frames and its display reports HDR10, so the
+   * stream is HDR for clients that ask for it (scRGB to PQ) and SDR otherwise (scRGB to
+   * sRGB), as with Desktop Duplication. The mosaic canvas is 8-bit: an HDR seat is not
+   * shown in a mosaic.
    */
   class display_ridd_vram_t: public display_vram_t {
   public:
@@ -1077,6 +1094,7 @@ namespace platf::dxgi {
       std::chrono::steady_clock::time_point next_open;  ///< When to retry opening the slot.
       texture2d_t waiting;  ///< Image shown until the session publishes a frame; null = black.
       bool showing_waiting = false;  ///< The waiting image is on the canvas.
+      bool format_reported = false;  ///< A frame the 8-bit canvas cannot take (an HDR seat) was logged.
     };
 
     /**

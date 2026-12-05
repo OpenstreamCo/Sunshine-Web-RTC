@@ -1973,8 +1973,14 @@ namespace platf::dxgi {
       BOOST_LOG(info) << "Capture size changed ["sv << width << 'x' << height << " -> "sv << frame.Width << 'x' << frame.Height << ']';
       return capture_e::reinit;
     }
-    if (static_cast<DXGI_FORMAT>(frame.DxgiFormat) != capture_format) {
-      BOOST_LOG(info) << "Capture format changed ["sv << dxgi_format_to_string(capture_format) << " -> "sv << dxgi_format_to_string(static_cast<DXGI_FORMAT>(frame.DxgiFormat)) << ']';
+    if (const auto format = static_cast<DXGI_FORMAT>(frame.DxgiFormat); format != capture_format) {
+      if (!ridd_capture_format_supported(format)) {
+        // init() would fall back to BGRA and land here again: stop instead of looping.
+        BOOST_LOG(error) << "RemoteIdd: unsupported frame format ["sv << dxgi_format_to_string(format) << ']';
+        return capture_e::capture_error;
+      }
+      // The seat switched between SDR and HDR.
+      BOOST_LOG(info) << "Capture format changed ["sv << dxgi_format_to_string(capture_format) << " -> "sv << dxgi_format_to_string(format) << ']';
       return capture_e::reinit;
     }
 
@@ -2060,6 +2066,9 @@ namespace platf::dxgi {
       });
 
       if (static_cast<DXGI_FORMAT>(frame.DxgiFormat) != capture_format) {
+        if (!std::exchange(tile.format_reported, true)) {
+          BOOST_LOG(warning) << "RemoteIdd mosaic: session "sv << tile.session << " publishes "sv << dxgi_format_to_string(static_cast<DXGI_FORMAT>(frame.DxgiFormat)) << " frames; a mosaic only shows SDR seats"sv;
+        }
         continue;
       }
       if ((frame.Width < tile.frame_width || frame.Height < tile.frame_height) && (frame.Width < static_cast<uint32_t>(tile.width) || frame.Height < static_cast<uint32_t>(tile.height))) {

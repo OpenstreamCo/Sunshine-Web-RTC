@@ -185,20 +185,28 @@ namespace platf::dxgi {
     };
   }
 
+  bool ridd_capture_format_supported(DXGI_FORMAT format) {
+    switch (format) {
+      case DXGI_FORMAT_R16G16B16A16_FLOAT:
+      case DXGI_FORMAT_B8G8R8A8_UNORM:
+      case DXGI_FORMAT_B8G8R8X8_UNORM:
+      case DXGI_FORMAT_R8G8B8A8_UNORM:
+        return true;
+      default:
+        return false;
+    }
+  }
+
   // Out of line: FrameConsumer is incomplete in display.h.
   display_ridd_vram_t::display_ridd_vram_t() = default;
   display_ridd_vram_t::~display_ridd_vram_t() = default;
 
   int display_ridd_vram_t::init(const ::video::config_t &config, const std::string &display_name) {
-    if (config.dynamicRange) {
-      BOOST_LOG(error) << "RemoteIdd capture does not support HDR yet"sv;
-      return -1;
-    }
     if (display_base_t::init(config, display_name)) {
       return -1;
     }
 
-    // IddCx 1.4 swapchains are always 8-bit BGRA.
+    // An SDR seat's swapchain is 8-bit BGRA; the mosaic canvas always is.
     capture_format = DXGI_FORMAT_B8G8R8A8_UNORM;
 
     auto ns = ridd_namespace();
@@ -217,7 +225,13 @@ namespace platf::dxgi {
         BOOST_LOG(error) << "RemoteIdd: no frame slot for session "sv << session << "; is the driver running?"sv;
         return -1;
       }
-      BOOST_LOG(info) << "RemoteIdd: reading frames for session "sv << session;
+      // A seat in HDR publishes FP16 scRGB: capture in the format of its frames (snapshot()
+      // reinitializes when the seat switches).
+      RemoteIddFrameInfo latest {};
+      if (consumer->LatestFrame(&latest) && ridd_capture_format_supported(static_cast<DXGI_FORMAT>(latest.DxgiFormat))) {
+        capture_format = static_cast<DXGI_FORMAT>(latest.DxgiFormat);
+      }
+      BOOST_LOG(info) << "RemoteIdd: reading frames for session "sv << session << " ["sv << dxgi_format_to_string(capture_format) << (is_hdr() ? ", HDR display]"sv : "]"sv);
       read_refresh_rate();
       return 0;
     }
