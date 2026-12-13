@@ -28,6 +28,7 @@
   #include <src/logging.h>
   #include <src/platform/windows/display.h>
   #include <src/platform/windows/remoteidd/FrameConsumer.h>
+  #include <src/platform/windows/utf_utils.h>
 
 using Microsoft::WRL::ComPtr;
 using namespace std::chrono_literals;
@@ -915,5 +916,41 @@ TEST(RemoteIddCaptureRateTest, MatchesAFractionalDisplayRate) {
 TEST(RemoteIddCaptureRateTest, KeepsIntegralAndExactRates) {
   expect_rate(platf::dxgi::adjust_capture_rate({120, 1}, 120, 60, {0, 0}), 60, 1);
   expect_rate(platf::dxgi::adjust_capture_rate({60000, 1001}, 60, 60, {5994, 100}), 5994, 100);
+}
+
+TEST(RemoteIddDisplayTest, OnlyRemoteIddSkipsTheDuplicationTest) {
+  // On Windows 10 Desktop Duplication fails on a reconnected RDP session; RemoteIdd does not use it.
+  EXPECT_FALSE(platf::dxgi::capture_needs_duplication("remoteidd"));
+  EXPECT_TRUE(platf::dxgi::capture_needs_duplication(""));
+  EXPECT_TRUE(platf::dxgi::capture_needs_duplication("ddx"));
+  EXPECT_TRUE(platf::dxgi::capture_needs_duplication("wgc"));
+}
+
+TEST(RemoteIddDisplayTest, ListsEveryDesktopOutputWithoutTestingDuplication) {
+  ComPtr<IDXGIFactory1> factory;
+  ASSERT_TRUE(SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))));
+  std::vector<std::string> attached;
+  ComPtr<IDXGIAdapter1> adapter;
+  for (UINT a = 0; factory->EnumAdapters1(a, &adapter) != DXGI_ERROR_NOT_FOUND; ++a) {
+    ComPtr<IDXGIOutput> output;
+    for (UINT o = 0; adapter->EnumOutputs(o, &output) != DXGI_ERROR_NOT_FOUND; ++o) {
+      DXGI_OUTPUT_DESC desc;
+      output->GetDesc(&desc);
+      if (desc.AttachedToDesktop) {
+        attached.emplace_back(utf_utils::to_utf8(desc.DeviceName));
+      }
+    }
+  }
+  if (attached.empty()) {
+    GTEST_SKIP() << "No display output attached to the desktop";
+  }
+
+  auto restore_capture = config::video.capture;
+  config::video.capture = "remoteidd";
+  auto cleanup = util::fail_guard([&]() {
+    config::video.capture = restore_capture;
+  });
+
+  EXPECT_EQ(platf::display_names(platf::mem_type_e::dxgi), attached);
 }
 #endif

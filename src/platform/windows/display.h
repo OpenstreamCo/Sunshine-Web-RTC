@@ -969,6 +969,20 @@ namespace platf::dxgi {
   mosaic_rect_t mosaic_rect(int cells, int canvas_width, int canvas_height);
 
   /**
+   * @brief Whether a capture method needs Desktop Duplication to work on an output.
+   *
+   * RemoteIdd reads its frames from the driver's shared texture, never with Desktop
+   * Duplication. On Windows 10, DuplicateOutput() fails with E_UNEXPECTED on the display of
+   * an RDP session once that session has been reconnected, and keeps failing until the
+   * session signs out, while RemoteIdd still delivers its frames. Testing Desktop
+   * Duplication would turn such a display down.
+   *
+   * @param capture Value of the capture setting.
+   * @return `false` for RemoteIdd, `true` for every other capture method.
+   */
+  bool capture_needs_duplication(std::string_view capture);
+
+  /**
    * @brief Capture rate for a client frame rate on a display refresh rate.
    *
    * An exact X100 client rate is used as is. On a display with a fractional refresh rate
