@@ -52,12 +52,13 @@ namespace {
     ComPtr<ID3D11Texture2D> texture;
     ComPtr<ID3D11RenderTargetView> rtv;
 
-    bool init(ID3D11Device *dev, UINT width, UINT height) {
+    // An SDR seat's swapchain is 8-bit BGRA; a seat in HDR hands FP16 scRGB.
+    bool init(ID3D11Device *dev, UINT width, UINT height, DXGI_FORMAT format = DXGI_FORMAT_B8G8R8A8_UNORM) {
       D3D11_TEXTURE2D_DESC d {};
       d.Width = width;
       d.Height = height;
       d.MipLevels = d.ArraySize = 1;
-      d.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+      d.Format = format;
       d.SampleDesc.Count = 1;
       d.Usage = D3D11_USAGE_DEFAULT;
       d.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
@@ -887,6 +888,224 @@ TEST(RemoteIddCaptureTest, ReinitializesWhenMosaicLayoutChanges) {
   std::this_thread::sleep_for(300ms);
   std::shared_ptr<platf::img_t> again;
   EXPECT_EQ(mosaic->snapshot(pull, again, 10ms, false), platf::capture_e::reinit);
+}
+
+namespace {
+  /**
+   * @brief Point the capture backend at a test session's frame slot, restored on destruction.
+   */
+  struct ridd_session_env_t {
+    std::string restore_capture = config::video.capture;
+
+    explicit ridd_session_env_t(UINT32 session) {
+      SetEnvironmentVariableW(L"OSMS_RIDD_NS", test_ns);
+      SetEnvironmentVariableW(L"OSMS_RIDD_SESSION", std::to_wstring(session).c_str());
+      config::video.capture = "remoteidd";
+    }
+
+    ~ridd_session_env_t() {
+      config::video.capture = restore_capture;
+      SetEnvironmentVariableW(L"OSMS_RIDD_NS", nullptr);
+      SetEnvironmentVariableW(L"OSMS_RIDD_SESSION", nullptr);
+    }
+
+    ridd_session_env_t(const ridd_session_env_t &) = delete;
+    ridd_session_env_t &operator=(const ridd_session_env_t &) = delete;
+  };
+
+  /**
+   * @brief Open the RemoteIdd backend for a client that asks for SDR (0) or HDR (1).
+   */
+  std::shared_ptr<platf::dxgi::display_ridd_vram_t> open_ridd_display(int dynamic_range) {
+    video::config_t config {1920, 1080, 60, 0, 20000, 1, 1, 0, 1, dynamic_range, 0, 0};
+    return std::dynamic_pointer_cast<platf::dxgi::display_ridd_vram_t>(platf::display(platf::mem_type_e::dxgi, "", config));
+  }
+
+  /**
+   * @brief Snapshot until a frame arrives or the backend answers something other than a timeout.
+   */
+  platf::capture_e next_snapshot(platf::dxgi::display_ridd_vram_t &disp, std::shared_ptr<platf::img_t> &img) {
+    auto pull = [&](std::shared_ptr<platf::img_t> &out) {
+      out = disp.alloc_img();
+      return true;
+    };
+    for (int i = 0; i < 20; ++i) {
+      auto status = disp.snapshot(pull, img, 100ms, false);
+      if (status == platf::capture_e::ok) {
+        disp.release_snapshot();
+      }
+      if (status != platf::capture_e::timeout) {
+        return status;
+      }
+    }
+    return platf::capture_e::timeout;
+  }
+}  // namespace
+
+TEST(RemoteIddCaptureFormatTest, AcceptsFp16AndEightBitRgb) {
+  using platf::dxgi::ridd_capture_format_supported;
+  EXPECT_TRUE(ridd_capture_format_supported(DXGI_FORMAT_R16G16B16A16_FLOAT));
+  EXPECT_TRUE(ridd_capture_format_supported(DXGI_FORMAT_B8G8R8A8_UNORM));
+  EXPECT_TRUE(ridd_capture_format_supported(DXGI_FORMAT_B8G8R8X8_UNORM));
+  EXPECT_TRUE(ridd_capture_format_supported(DXGI_FORMAT_R8G8B8A8_UNORM));
+  EXPECT_FALSE(ridd_capture_format_supported(DXGI_FORMAT_UNKNOWN));
+  EXPECT_FALSE(ridd_capture_format_supported(DXGI_FORMAT_R10G10B10A2_UNORM));
+  EXPECT_FALSE(ridd_capture_format_supported(DXGI_FORMAT_NV12));
+}
+
+/**
+ * @brief A client that asks for HDR can stream an SDR seat (the stream is SDR in 10 bits).
+ */
+TEST(RemoteIddCaptureTest, AcceptsAnHdrClientOnAnSdrSeat) {
+  ComPtr<ID3D11Device> pdev;
+  ComPtr<ID3D11DeviceContext> pctx;
+  if (!create_device(pdev, pctx)) {
+    GTEST_SKIP() << "No D3D11 hardware device";
+  }
+
+  const auto session = unique_session(10);
+  osms::ridd::FramePublisher publisher(pdev, pctx, session, test_ns, nullptr);
+  frame_source_t boot;
+  ASSERT_TRUE(boot.init(pdev.Get(), 64, 64));
+  ASSERT_EQ(publisher.Publish(boot.texture.Get(), 0), osms::ridd::FramePublisher::Result::Published);
+  ridd_session_env_t env(session);
+
+  auto disp = open_ridd_display(1);
+  if (!disp) {
+    GTEST_SKIP() << "No display output to initialize the capture backend";
+  }
+  frame_source_t src;
+  ASSERT_TRUE(src.init(pdev.Get(), disp->width_before_rotation, disp->height_before_rotation));
+  ASSERT_EQ(publisher.Publish(src.texture.Get(), 0), osms::ridd::FramePublisher::Result::Published);
+
+  std::shared_ptr<platf::img_t> img;
+  ASSERT_EQ(next_snapshot(*disp, img), platf::capture_e::ok);
+  EXPECT_EQ(img->pixel_pitch, 4);
+}
+
+/**
+ * @brief When the seat turns HDR on, its FP16 frames make the backend reinitialize, and the
+ * new backend captures them as FP16 (the encoder converts scRGB to PQ or sRGB).
+ */
+TEST(RemoteIddCaptureTest, ReinitializesWhenTheSeatSwitchesToHdr) {
+  ComPtr<ID3D11Device> pdev;
+  ComPtr<ID3D11DeviceContext> pctx;
+  if (!create_device(pdev, pctx)) {
+    GTEST_SKIP() << "No D3D11 hardware device";
+  }
+
+  const auto session = unique_session(11);
+  osms::ridd::FramePublisher publisher(pdev, pctx, session, test_ns, nullptr);
+  frame_source_t boot;
+  ASSERT_TRUE(boot.init(pdev.Get(), 64, 64));
+  ASSERT_EQ(publisher.Publish(boot.texture.Get(), 0), osms::ridd::FramePublisher::Result::Published);
+  ridd_session_env_t env(session);
+
+  auto disp = open_ridd_display(1);
+  if (!disp) {
+    GTEST_SKIP() << "No display output to initialize the capture backend";
+  }
+  const UINT width = disp->width_before_rotation;
+  const UINT height = disp->height_before_rotation;
+  frame_source_t hdr;
+  ASSERT_TRUE(hdr.init(pdev.Get(), width, height, DXGI_FORMAT_R16G16B16A16_FLOAT));
+  ASSERT_EQ(publisher.Publish(hdr.texture.Get(), 0), osms::ridd::FramePublisher::Result::Published);
+
+  std::shared_ptr<platf::img_t> img;
+  EXPECT_EQ(next_snapshot(*disp, img), platf::capture_e::reinit);
+
+  disp = open_ridd_display(1);
+  ASSERT_TRUE(disp);
+  ASSERT_EQ(publisher.Publish(hdr.texture.Get(), 0), osms::ridd::FramePublisher::Result::Published);
+  ASSERT_EQ(next_snapshot(*disp, img), platf::capture_e::ok);
+  EXPECT_EQ(img->pixel_pitch, 8);
+}
+
+/**
+ * @brief A frame format the encoder cannot take stops the capture instead of reinitializing
+ * forever.
+ */
+TEST(RemoteIddCaptureTest, StopsOnAnUnsupportedFrameFormat) {
+  ComPtr<ID3D11Device> pdev;
+  ComPtr<ID3D11DeviceContext> pctx;
+  if (!create_device(pdev, pctx)) {
+    GTEST_SKIP() << "No D3D11 hardware device";
+  }
+
+  const auto session = unique_session(12);
+  osms::ridd::FramePublisher publisher(pdev, pctx, session, test_ns, nullptr);
+  frame_source_t boot;
+  ASSERT_TRUE(boot.init(pdev.Get(), 64, 64, DXGI_FORMAT_R10G10B10A2_UNORM));
+  ASSERT_EQ(publisher.Publish(boot.texture.Get(), 0), osms::ridd::FramePublisher::Result::Published);
+  ridd_session_env_t env(session);
+
+  // Not a format to capture in: the backend opens in 8-bit BGRA.
+  auto disp = open_ridd_display(0);
+  if (!disp) {
+    GTEST_SKIP() << "No display output to initialize the capture backend";
+  }
+  frame_source_t src;
+  ASSERT_TRUE(src.init(pdev.Get(), disp->width_before_rotation, disp->height_before_rotation, DXGI_FORMAT_R10G10B10A2_UNORM));
+  ASSERT_EQ(publisher.Publish(src.texture.Get(), 0), osms::ridd::FramePublisher::Result::Published);
+
+  std::shared_ptr<platf::img_t> img;
+  EXPECT_EQ(next_snapshot(*disp, img), platf::capture_e::capture_error);
+}
+
+/**
+ * @brief The mosaic canvas is 8-bit: a seat in HDR is converted to SDR (its SDR white, scRGB
+ * 2.5 at 200 nits, becomes 255) next to an SDR seat, and the mosaic stream is SDR.
+ */
+TEST(RemoteIddCaptureTest, ConvertsAnHdrSeatToSdrInAMosaic) {
+  ComPtr<ID3D11Device> pdev;
+  ComPtr<ID3D11DeviceContext> pctx;
+  if (!create_device(pdev, pctx)) {
+    GTEST_SKIP() << "No D3D11 hardware device";
+  }
+
+  const auto host = unique_session(13);
+  const auto guest = unique_session(14);
+  osms::ridd::FramePublisher host_pub(pdev, pctx, host, test_ns, nullptr);
+  osms::ridd::FramePublisher guest_pub(pdev, pctx, guest, test_ns, nullptr);
+  frame_source_t host_src;
+  frame_source_t guest_src;
+  ASSERT_TRUE(host_src.init(pdev.Get(), 64, 64));
+  ASSERT_TRUE(guest_src.init(pdev.Get(), 64, 64, DXGI_FORMAT_R16G16B16A16_FLOAT));
+  host_src.paint(pctx.Get(), 11);
+  // scRGB: red at the SDR white (200 nits), green at half of it in linear light, no blue.
+  const float hdr_color[4] = {2.5f, 1.25f, 0.0f, 1.0f};
+  pctx->ClearRenderTargetView(guest_src.rtv.Get(), hdr_color);
+  ASSERT_EQ(host_pub.Publish(host_src.texture.Get(), 0), osms::ridd::FramePublisher::Result::Published);
+  ASSERT_EQ(guest_pub.Publish(guest_src.texture.Get(), 0), osms::ridd::FramePublisher::Result::Published);
+
+  mosaic_dir_t files;
+  files.write("canvas 128 64\n" + std::to_string(host) + " Right\n" + std::to_string(guest) + " Left\n");
+  ridd_session_env_t env(host);
+
+  auto disp = open_ridd_display(0);
+  if (!disp) {
+    GTEST_SKIP() << "No display output to initialize the capture backend";
+  }
+  ASSERT_NE(disp->canvas_texture(), nullptr);
+
+  EXPECT_FALSE(disp->is_hdr());
+
+  std::shared_ptr<platf::img_t> img;
+  ASSERT_EQ(next_snapshot(*disp, img), platf::capture_e::ok);
+  EXPECT_EQ(img->pixel_pitch, 4);
+  // Guest in HDR, left: red 255, green sRGB(0.5) = 0.735 (187 or 188), blue 0.
+  const auto guest_px = read_id_at(disp->canvas_texture(), 32, 32);
+  EXPECT_EQ(guest_px & 0xFF, 255u);
+  EXPECT_NEAR(static_cast<double>((guest_px >> 8) & 0xFF), 187.5, 1.0);
+  EXPECT_EQ((guest_px >> 16) & 0xFF, 0u);
+  EXPECT_EQ(read_id_at(disp->canvas_texture(), 96, 32), 11u);  // host, right
+
+  // The guest goes on presenting HDR frames and the host still gets through.
+  ASSERT_EQ(guest_pub.Publish(guest_src.texture.Get(), 0), osms::ridd::FramePublisher::Result::Published);
+  host_src.paint(pctx.Get(), 33);
+  ASSERT_EQ(host_pub.Publish(host_src.texture.Get(), 0), osms::ridd::FramePublisher::Result::Published);
+  ASSERT_EQ(next_snapshot(*disp, img), platf::capture_e::ok);
+  EXPECT_EQ(read_id_at(disp->canvas_texture(), 96, 32), 33u);
 }
 
 namespace {

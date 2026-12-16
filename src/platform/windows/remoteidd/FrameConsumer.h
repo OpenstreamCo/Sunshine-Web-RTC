@@ -40,6 +40,9 @@ namespace osms::ridd
         HANDLE ReadyEvent() const { return m_evReady; }
         // FrameId del descriptor más reciente sin tomar la textura; 0 si aún no hay frame.
         uint64_t LatestFrameId() const;
+        // Descriptor más reciente sin tomar la textura (formato, tamaño…); false si aún no
+        // hay frame. Sunshine lo mira al abrir para capturar en el formato que publica el driver.
+        bool LatestFrame(RemoteIddFrameInfo* info) const;
 
         // Lee el descriptor más reciente, (re)abre la textura si cambió y toma el keyed
         // mutex. La textura sigue siendo del consumidor hasta Release().
